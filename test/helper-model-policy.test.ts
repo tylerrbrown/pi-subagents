@@ -1,11 +1,17 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  chooseUnpinnedHelper,
   type HelperModelSource,
   loadSubscriptionUsage,
   pickHelperEffort,
   selectHelperFromRegistry,
   selectSubscriptionHelper,
+  UNPINNED_HELPER_REFUSAL,
 } from "../src/helper-model-policy.js";
+import { setScopeModelsEnabled } from "../src/model-scope.js";
 
 const now = Date.parse("2026-11-30T18:00:00Z");
 const fresh = "2026-11-30T17:30:00Z";
@@ -102,10 +108,13 @@ describe("selectSubscriptionHelper", () => {
     expect(selectSubscriptionHelper({ models: [claude], usage: undefined, now })).toBeUndefined();
   });
 
-  it("drops effort to the nearest supported level", () => {
+  it("follows the SDK support rules, including off, and does not assume xhigh", () => {
     const narrow = model("xai", "grok-4", { thinkingLevelMap: { medium: null, high: null, low: "low" } });
     expect(pickHelperEffort(narrow, "medium")).toBe("low");
-    expect(pickHelperEffort({ ...narrow, reasoning: false }, "medium")).toBeUndefined();
+    expect(pickHelperEffort({ ...narrow, reasoning: false }, "medium")).toBe("off");
+    expect(pickHelperEffort(model("xai", "grok-4"), "off")).toBe("off");
+    expect(pickHelperEffort(model("xai", "grok-4"), "xhigh")).toBe("high");
+    expect(pickHelperEffort(model("xai", "grok-4", { thinkingLevelMap: { xhigh: "xhigh" } }), "xhigh")).toBe("xhigh");
   });
 });
 
@@ -137,6 +146,81 @@ describe("selectHelperFromRegistry", () => {
       usage: usage({ grok: pool(20, soon) }),
     });
     expect(picked).toBeUndefined();
+  });
+});
+
+describe("chooseUnpinnedHelper", () => {
+  const registry = {
+    getAvailable: () => [grok],
+    getAll: () => [grok, paid],
+    getProvider: (provider: string) => provider === "xai"
+      ? { auth: { oauth: { isSubscription: true } } }
+      : { auth: { oauth: { isSubscription: false } } },
+    isUsingOAuth: (entry: HelperModelSource) => entry.provider === "xai",
+  };
+
+  it("refuses a paid parent when no subscription quota is safe", () => {
+    expect(chooseUnpinnedHelper({
+      registry,
+      parent: paid,
+      cwd: "/tmp",
+      now,
+      usage: usage({ claude: pool(99, later) }),
+    })).toEqual({ kind: "refused" });
+    expect(UNPINNED_HELPER_REFUSAL).toMatch(/paid/);
+  });
+
+  it("keeps a subscription parent when the snapshot is stale", () => {
+    const choice = chooseUnpinnedHelper({
+      registry,
+      parent: grok,
+      cwd: "/tmp",
+      now,
+      usage: usage({ grok: pool(10, soon, "2026-11-30T10:00:00Z") }),
+    });
+    expect(choice).toMatchObject({ kind: "selected", model: grok });
+  });
+
+  it("refuses an exhausted subscription parent", () => {
+    expect(chooseUnpinnedHelper({
+      registry: { ...registry, getAvailable: () => [] },
+      parent: grok,
+      cwd: "/tmp",
+      now,
+      usage: usage({ grok: pool(96, soon) }),
+    })).toEqual({ kind: "refused" });
+  });
+
+  it("filters the allowlist by the parent project, not another directory", () => {
+    const parent = mkdtempSync(join(tmpdir(), "helper-parent-"));
+    const destination = mkdtempSync(join(tmpdir(), "helper-dest-"));
+    mkdirSync(join(parent, ".pi"), { recursive: true });
+    mkdirSync(join(destination, ".pi"), { recursive: true });
+    writeFileSync(join(parent, ".pi", "settings.json"), JSON.stringify({ enabledModels: ["xai/grok-4"] }));
+    writeFileSync(join(destination, ".pi", "settings.json"), JSON.stringify({ enabledModels: ["anthropic/claude-api"] }));
+    setScopeModelsEnabled(true);
+    try {
+      const scoped = { ...registry, getAvailable: () => [grok, paid], getAll: () => [grok, paid] };
+      const choice = chooseUnpinnedHelper({
+        registry: scoped,
+        parent: paid,
+        cwd: parent,
+        now,
+        usage: usage({ grok: pool(20, soon) }),
+      });
+      expect(choice).toMatchObject({ kind: "selected", model: grok });
+      expect(chooseUnpinnedHelper({
+        registry: scoped,
+        parent: paid,
+        cwd: destination,
+        now,
+        usage: usage({ grok: pool(20, soon) }),
+      })).toEqual({ kind: "refused" });
+    } finally {
+      setScopeModelsEnabled(false);
+      rmSync(parent, { recursive: true, force: true });
+      rmSync(destination, { recursive: true, force: true });
+    }
   });
 });
 

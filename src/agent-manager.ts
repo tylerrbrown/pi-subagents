@@ -22,13 +22,13 @@ import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-wor
 import { resumeAgent, runAgent, type ToolActivity } from "./agent-runner.js";
 import { getAgentConfig } from "./agent-types.js";
 import { type ContextGuardState, resolveContextThresholds } from "./context-guard.js";
-import { selectHelperFromRegistry } from "./helper-model-policy.js";
+import { chooseUnpinnedHelper, UNPINNED_HELPER_REFUSAL } from "./helper-model-policy.js";
 import { syncEffectiveInvocation } from "./invocation-truth.js";
 import { assignHandle, handleBase, isReservedHandle } from "./mention.js";
 import { describeModel, describeRequestedModel, resolveModel } from "./model-resolver.js";
 import { foldWorkReconcileLedger, WORK_RECONCILE_CHECKPOINT_VERSION, workReconcileCheckpointKey } from "./notification-ledger.js";
 import { classifyRunFailure } from "./status-note.js";
-import type { AgentCapabilityAdditions, AgentInvocation, AgentRecord, AgentTombstone, IsolationMode, MentionResolution, Pool, StopReason, SubagentType, ThinkingLevel } from "./types.js";
+import type { AgentCapabilityAdditions, AgentInvocation, AgentRecord, AgentTombstone, EffectiveThinkingLevel, IsolationMode, MentionResolution, Pool, StopReason, SubagentType } from "./types.js";
 import { addUsage, type LifetimeUsage } from "./usage.js";
 import { assertWorkString, requestWork, requestWorkReply, retainedWorkSnapshots, validateWorkBinding, validateWorkRecovery, validateWorkReservation, validateWorkSkipped, type WorkBinding, type WorkRecovery, type WorkSnapshot, type WorkSnapshotV2, type WorkTerminalProof, workBindingDigest, workLaunchKey, workTerminalProofDigest } from "./work-lifecycle.js";
 import type { CompiledSchema } from "./workflow/json-schema.js";
@@ -229,7 +229,7 @@ export interface SpawnOptions extends AgentCapabilityAdditions {
   runDeadlineMs?: number;
   isolated?: boolean;
   inheritContext?: boolean;
-  thinkingLevel?: ThinkingLevel;
+  thinkingLevel?: EffectiveThinkingLevel;
   isBackground?: boolean;
   /**
    * Skip whichever pool's queue check applies to this spawn — start immediately
@@ -939,19 +939,20 @@ export class AgentManager {
     const startedAt = Date.now();
     const config = getAgentConfig(type);
     if (!options.model && !config?.model && !options.resumeSessionFile) {
-      const picked = selectHelperFromRegistry({
+      const choice = chooseUnpinnedHelper({
         registry: ctx.modelRegistry,
         parent: ctx.model,
         parentThinking: ctx.thinkingLevel,
-        cwd: options.cwd ?? ctx.cwd,
+        cwd: options.configCwd ?? ctx.cwd,
         now: Date.now(),
       });
-      if (picked) {
+      if (choice?.kind === "refused") throw new Error(UNPINNED_HELPER_REFUSAL);
+      if (choice?.kind === "selected") {
         options = {
           ...options,
-          model: picked.model,
-          ...(options.thinkingLevel == null && !config?.thinking && picked.thinking
-            ? { thinkingLevel: picked.thinking }
+          model: choice.model,
+          ...(options.thinkingLevel == null && !config?.thinking
+            ? { thinkingLevel: choice.thinking }
             : {}),
         };
       }
@@ -971,14 +972,15 @@ export class AgentManager {
       ?? (ctx.model ? describeModel(ctx.model).modelId : undefined);
     const thinking = options.thinkingLevel ?? config?.thinking ?? ctx.thinkingLevel;
     const invocation: AgentInvocation = {
+      ...options.invocation,
       ...(predictedModel ? describeModel(predictedModel) : {}),
       thinking,
-      requestedThinking: thinking,
-      ...(requestedModel && ctx.modelRegistry
-        ? describeRequestedModel(requestedModel, ctx.modelRegistry)
-        : { requestedModel, requestedModelId: requestedModel }),
-      ...options.invocation,
     };
+    if (invocation.requestedModel === undefined && requestedModel) {
+      Object.assign(invocation, ctx.modelRegistry
+        ? describeRequestedModel(requestedModel, ctx.modelRegistry)
+        : { requestedModel, requestedModelId: requestedModel });
+    }
     invocation.requestedThinking ??= thinking;
     const contextThresholds = resolveContextThresholds(
       { warn: options.contextWarnPercent, stop: options.contextStopPercent },

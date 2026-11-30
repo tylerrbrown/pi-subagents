@@ -28,14 +28,14 @@ import { ContextGuard, type ContextGuardState, type ContextThresholds, getContex
 import { loadCustomAgents } from "./custom-agents.js";
 import { DEFAULT_AGENTS } from "./default-agents.js";
 import { detectEnv } from "./env.js";
-import { selectHelperFromRegistry } from "./helper-model-policy.js";
+import { chooseUnpinnedHelper, UNPINNED_HELPER_REFUSAL } from "./helper-model-policy.js";
 import { buildMemoryBlock, buildReadOnlyMemoryBlock } from "./memory.js";
 import { createNestedSubagentTools, getMaxSubagentDepth, type NestedAgentManager } from "./nested-tools.js";
 import { projectReadScopes } from "./project-scope.js";
 import { buildAgentPrompt, inheritableParentPrompt, type PromptExtras } from "./prompts.js";
 import { preloadSkills } from "./skill-loader.js";
 import { createStructuredCapture, createStructuredOutputTool, structuredRetryPrompt } from "./structured-output.js";
-import type { AgentCapabilityAdditions, AgentConfig, SubagentType, ThinkingLevel } from "./types.js";
+import type { AgentCapabilityAdditions, AgentConfig, EffectiveThinkingLevel, SubagentType } from "./types.js";
 import type { LifetimeUsage } from "./usage.js";
 import type { CompiledSchema } from "./workflow/json-schema.js";
 
@@ -587,7 +587,7 @@ export interface RunOptions extends AgentCapabilityAdditions {
   /** Applies only when the agent file leaves `isolated:` unset — frontmatter is authoritative. */
   isolated?: boolean;
   inheritContext?: boolean;
-  thinkingLevel?: ThinkingLevel;
+  thinkingLevel?: EffectiveThinkingLevel;
   /**
    * Reopen this pi session file rather than starting an empty conversation.
    * `createAgentSession` seeds itself from whatever its SessionManager holds,
@@ -1107,26 +1107,24 @@ export async function runAgent(
     }
   }
 
-  // Resolve model: explicit option > config.model > subscription quota > parent.
-  // The quota pick runs only when nothing was pinned. A stale usage snapshot
-  // leaves the parent model in place.
+  // Resolve model: explicit option > config.model > subscription quota.
+  // Unpinned selection never keeps a paid parent. Scope is the parent project.
   let model = options.model ?? resolveDefaultModel(
     ctx.model, ctx.modelRegistry, agentConfig?.model,
   );
-  let thinkingLevel = options.thinkingLevel ?? agentConfig?.thinking ?? ctx.thinkingLevel;
+  let thinkingLevel: EffectiveThinkingLevel | undefined = options.thinkingLevel ?? agentConfig?.thinking ?? ctx.thinkingLevel;
   if (!options.model && !agentConfig?.model && !options.resumeSessionFile) {
-    const picked = selectHelperFromRegistry({
+    const choice = chooseUnpinnedHelper({
       registry: ctx.modelRegistry,
       parent: ctx.model,
       parentThinking: ctx.thinkingLevel,
-      cwd: effectiveCwd,
+      cwd: options.configCwd ?? ctx.cwd,
       now: Date.now(),
     });
-    if (picked) {
-      model = picked.model;
-      if (options.thinkingLevel == null && agentConfig?.thinking == null && picked.thinking) {
-        thinkingLevel = picked.thinking;
-      }
+    if (choice?.kind === "refused") throw new Error(UNPINNED_HELPER_REFUSAL);
+    if (choice?.kind === "selected") {
+      model = choice.model;
+      if (options.thinkingLevel == null && agentConfig?.thinking == null) thinkingLevel = choice.thinking;
     }
   }
 

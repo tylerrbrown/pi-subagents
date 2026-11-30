@@ -5,18 +5,22 @@
  * (`ops/state/sentinel-probe-llm-subscription-usage/usage.json`) the same way
  * keel crew does: a pool at or above 95% is out, and a stale or unreadable
  * snapshot is not treated as empty quota. Among remaining subscription quotas,
- * the one that resets soonest wins. Paid API providers are never selected.
+ * the one that resets soonest wins. An unpinned fallback never keeps a paid parent.
  */
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { clampThinkingLevel, type Model, type ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { isModelInScope, type ModelRegistryRef, readEnabledModels, resolveEnabledModels } from "./enabled-models.js";
 import { isScopeModelsEnabled } from "./model-scope.js";
-import type { ThinkingLevel } from "./types.js";
 
 const USAGE_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 const USAGE_CAP = 95;
-const LEVELS: readonly ThinkingLevel[] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+/** Unpinned spawn refusal. Explicit pins and resumes never hit this path. */
+export const UNPINNED_HELPER_REFUSAL =
+  "No safe subscription model for an unpinned helper. Refusing a paid, exhausted, or out-of-scope parent.";
 
 /** Usage-file pool for each subscription provider. Paid providers are absent. */
 const SUBSCRIPTION_POOL: Readonly<Record<string, string>> = {
@@ -30,7 +34,7 @@ export interface HelperModelSource {
   id: string;
   name?: string;
   reasoning?: boolean;
-  thinkingLevelMap?: Partial<Record<ThinkingLevel, string | null | undefined>>;
+  thinkingLevelMap?: Partial<Record<ModelThinkingLevel, string | null | undefined>>;
 }
 
 export interface HelperRegistry {
@@ -42,8 +46,12 @@ export interface HelperRegistry {
 
 export interface HelperPick<T extends HelperModelSource> {
   model: T;
-  thinking?: ThinkingLevel;
+  thinking?: ModelThinkingLevel;
 }
+
+export type UnpinnedHelperChoice<T extends HelperModelSource> =
+  | { kind: "selected"; model: T; thinking: ModelThinkingLevel }
+  | { kind: "refused" };
 
 function usagePath(): string | undefined {
   const home = process.env.CLAUDE_HOME;
@@ -105,20 +113,17 @@ function windowFor(row: Record<string, unknown>, model: HelperModelSource, now: 
   return quotaWindow(row.limits, key, now);
 }
 
-function levelSupported(model: HelperModelSource, level: ThinkingLevel): boolean {
-  if (model.reasoning === false) return false;
-  return model.thinkingLevelMap?.[level] !== null;
-}
-
-/** Keep the parent effort when this model can do it; otherwise the nearest supported level. */
-export function pickHelperEffort(model: HelperModelSource, parent?: string): ThinkingLevel | undefined {
-  if (model.reasoning === false) return undefined;
-  const parentLevel = parent && (LEVELS as readonly string[]).includes(parent) ? parent as ThinkingLevel : undefined;
-  if (parentLevel && levelSupported(model, parentLevel)) return parentLevel;
-  const start = parentLevel ? LEVELS.indexOf(parentLevel) : LEVELS.indexOf("medium");
-  for (let i = start; i >= 0; i--) if (levelSupported(model, LEVELS[i])) return LEVELS[i];
-  for (let i = start + 1; i < LEVELS.length; i++) if (levelSupported(model, LEVELS[i])) return LEVELS[i];
-  return undefined;
+/**
+ * Parent effort when the SDK says this model supports it.
+ * `off` stays off. `xhigh` and `max` count only when the model maps them.
+ */
+export function pickHelperEffort(model: HelperModelSource, parent?: string): ModelThinkingLevel {
+  const requested = parent && (THINKING_LEVELS as readonly string[]).includes(parent)
+    ? parent as ModelThinkingLevel
+    : "medium";
+  // The SDK reads `reasoning` and `thinkingLevelMap` only. Those fields are the
+  // whole of HelperModelSource that clampThinkingLevel consults.
+  return clampThinkingLevel(model as Model<any>, requested);
 }
 
 function sameModel(a: HelperModelSource, b: HelperModelSource): boolean {
@@ -186,8 +191,9 @@ function subscriptionActive<T extends HelperModelSource>(
 }
 
 /**
- * Registry wrapper for the unpinned spawn path. Any usage or auth failure
- * returns undefined so the caller keeps today's parent model and effort.
+ * Registry wrapper for the quota pick. Undefined means no fresh subscription
+ * quota under the cap; it does not authorize a paid parent.
+ * `cwd` is the parent project's directory, never the destination working directory.
  */
 export function selectHelperFromRegistry<T extends HelperModelSource>(args: {
   registry: {
@@ -225,4 +231,88 @@ export function selectHelperFromRegistry<T extends HelperModelSource>(args: {
     usage,
     now: args.now,
   });
+}
+
+function providerBlock(usage: unknown, pool: string): unknown {
+  if (!usage || typeof usage !== "object") return undefined;
+  const providers = (usage as { providers?: unknown }).providers;
+  if (!providers || typeof providers !== "object") return undefined;
+  return (providers as Record<string, unknown>)[pool];
+}
+
+/** True when a fresh snapshot shows this model at or past the cap, or with no open window. */
+function knownExhausted(model: HelperModelSource, usage: unknown, now: number): boolean {
+  const pool = SUBSCRIPTION_POOL[model.provider];
+  if (!pool || usage === undefined) return false;
+  const row = freshProvider(providerBlock(usage, pool), now);
+  if (!row) return false;
+  const window = windowFor(row, model, now);
+  if (!window) return true;
+  return window.usedPercent >= USAGE_CAP;
+}
+
+/** OAuth evidence that this model is not on a subscription login. Missing methods are not a denial. */
+function oauthRejects<T extends HelperModelSource>(
+  registry: { getProvider?: HelperRegistry["getProvider"]; isUsingOAuth?: (model: T) => boolean },
+  model: T,
+): boolean {
+  const info = registry.getProvider?.(model.provider);
+  if (info && info.auth?.oauth?.isSubscription !== true) return true;
+  if (!registry.isUsingOAuth) return false;
+  try {
+    return registry.isUsingOAuth(model) !== true;
+  } catch {
+    return true;
+  }
+}
+
+function outsideParentScope(
+  model: HelperModelSource,
+  registry: ModelRegistryRef,
+  cwd: string,
+): boolean {
+  if (!isScopeModelsEnabled()) return false;
+  const allowed = resolveEnabledModels(readEnabledModels(cwd), registry, cwd);
+  if (!allowed) return false;
+  return !isModelInScope(model, allowed);
+}
+
+/**
+ * Unpinned helper choice. A quota pick wins. Otherwise a live subscription
+ * parent is kept only when it is not known exhausted or outside the parent
+ * project's allowlist. A paid parent is refused. No parent leaves the choice
+ * unset so an explicit pin or resume can stay on its own path.
+ */
+export function chooseUnpinnedHelper<T extends HelperModelSource>(args: {
+  registry: {
+    getAvailable?: () => readonly T[];
+    getAll?: () => readonly unknown[];
+    getProvider?: HelperRegistry["getProvider"];
+    isUsingOAuth?: (model: T) => boolean;
+  };
+  parent?: T;
+  parentThinking?: string;
+  cwd: string;
+  now: number;
+  usage?: unknown;
+}): UnpinnedHelperChoice<T> | undefined {
+  const usage = args.usage !== undefined ? args.usage : loadSubscriptionUsage();
+  const picked = selectHelperFromRegistry({ ...args, usage });
+  if (picked) {
+    return {
+      kind: "selected",
+      model: picked.model,
+      thinking: picked.thinking ?? pickHelperEffort(picked.model, args.parentThinking),
+    };
+  }
+  const parent = args.parent;
+  if (!parent) return undefined;
+  const subscription = SUBSCRIPTION_POOL[parent.provider] !== undefined
+    && !oauthRejects(args.registry, parent)
+    && !knownExhausted(parent, usage, args.now)
+    && !outsideParentScope(parent, args.registry as ModelRegistryRef, args.cwd);
+  if (subscription) {
+    return { kind: "selected", model: parent, thinking: pickHelperEffort(parent, args.parentThinking) };
+  }
+  return { kind: "refused" };
 }

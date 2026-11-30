@@ -198,10 +198,10 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
       if (!dispatch.ok) return { ok: false, error: dispatch.message };
 
       // Same precedence as the Agent tool: the caller's model wins, the agent
-      // definition's is next, and the parent's is the floor. A model the script
-      // named and we cannot resolve is an error; one the definition named falls
-      // back to the parent silently, because the script never asked for it.
-      let model = ctx.model;
+      // definition's is next, and an unresolved or absent pin does not pretend
+      // the parent model was requested. A model the script named and we cannot
+      // resolve is an error.
+      let explicitModel: typeof ctx.model | undefined;
       const config = getAgentConfig(dispatch.type);
       const modelInput = request.model ?? config?.model;
       if (modelInput !== undefined) {
@@ -209,7 +209,7 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
         if (typeof resolved === "string") {
           if (request.model !== undefined) return { ok: false, error: resolved };
         } else {
-          model = resolved;
+          explicitModel = resolved;
         }
       }
 
@@ -220,14 +220,14 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
       // and NOT `modelInput` — the latter has already absorbed the agent file's
       // own `model:`, which is user-authored config and so earns the
       // warn-and-proceed branch rather than a refusal.
-      const scopeVerdict = checkModelScope({
-        model,
+      const scopeVerdict = explicitModel ? checkModelScope({
+        model: explicitModel,
         cwd: ctx.cwd,
         modelRegistry: ctx.modelRegistry,
         callerSupplied: request.model !== undefined,
         agentLabel: config?.displayName ?? dispatch.type,
         modelInput,
-      });
+      }) : { kind: "ok" as const };
       // This agent's failure, not the run's — the same shape a bad agent type
       // takes above. The script sees `null` and its siblings carry on, which is
       // the difference between one refused model and a discarded fan-out.
@@ -309,7 +309,7 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
             // doing. No `bypassQueue` needed: an agent outside the pool is
             // never queued behind it.
             ...(deps.workflowId !== undefined ? { workflowId: deps.workflowId } : {}),
-            ...(model !== undefined ? { model } : {}),
+            ...(explicitModel !== undefined ? { model: explicitModel } : {}),
             // Validated worker-side against the same list pi accepts, so the
             // cast asserts what the boundary has already checked. Left unset,
             // the agent definition's `thinking` (then the parent's) still wins —

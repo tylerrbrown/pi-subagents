@@ -104,10 +104,7 @@ describe("AgentManager — AWS model warnings", () => {
     expect(notify).not.toHaveBeenCalled();
   });
 
-  it("warns when an AWS model is INHERITED from the parent (no override)", async () => {
-    // No `model` on the spawn — the agent inherits ctx.model. When the parent
-    // itself runs on AWS, every child launch must still be flagged, so the
-    // warning keys off the effective model, not just an explicit override.
+  it("refuses an unpinned paid parent instead of launching it", () => {
     const notify = vi.fn();
     const ctx = {
       cwd: "/tmp",
@@ -118,14 +115,10 @@ describe("AgentManager — AWS model warnings", () => {
     resolvedRun();
     manager = new AgentManager();
 
-    const id = manager.spawn(mockPi, ctx, "general-purpose", "test", { description: "test" });
-    await manager.getRecord(id)!.promise;
-
-    expect(notify).toHaveBeenCalledOnce();
-    expect(notify).toHaveBeenCalledWith(
-      "Using AWS model amazon-bedrock/kimi-k2; this may incur AWS charges.",
-      "warning",
-    );
+    expect(() => manager.spawn(mockPi, ctx, "general-purpose", "test", { description: "test" }))
+      .toThrow(/paid/);
+    expect(runAgent).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
   });
 
   it("does not warn when an inherited parent model is a subscription", async () => {

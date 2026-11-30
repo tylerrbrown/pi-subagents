@@ -580,6 +580,18 @@ describe("child-safe nested Agent tools", () => {
 
     expect(spawnAndWait.mock.calls[0][1]).toBe(executionCtx);
   });
+
+  it("does not pass the inherited parent model as an explicit pin", async () => {
+    const [agent] = tools();
+    const executionCtx = ctx();
+    executionCtx.model = { provider: "anthropic", id: "claude-api" };
+    await agent.execute("call-1", {
+      subagent_type: "scout",
+      description: "unpinned",
+      prompt: "Do work",
+    } as any, undefined, undefined, executionCtx);
+    expect(spawnAndWait.mock.calls[0][4].model).toBeUndefined();
+  });
 });
 
 // setMaxSubagentDepth clamps its input, but test/settings.test.ts only asserts

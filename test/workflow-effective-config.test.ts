@@ -121,6 +121,17 @@ describe("the workflow host reports a child's effective configuration", () => {
     expect(reported[0]?.modelId).toBe("anthropic/claude-sonnet-4-6");
   });
 
+  it("refuses an unpinned paid parent instead of passing it as the model", async () => {
+    const host = createWorkflowHost({
+      pi,
+      ctx: ctx({ model: { provider: "amazon-bedrock", id: "kimi-k2" } }),
+      manager,
+    });
+    const result = await host.spawnAgent(spawnRequest());
+    expect(result.ok).toBe(false);
+    expect(runAgent).not.toHaveBeenCalled();
+  });
+
   it("discloses a thinking level pi clamped below what was asked for (#182)", async () => {
     childSessionReports({ model: { provider: "anthropic", id: "claude-haiku-4-5" }, thinkingLevel: "low" });
     const host = createWorkflowHost({ pi, ctx: ctx({}), manager });
