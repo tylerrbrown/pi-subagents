@@ -28,6 +28,7 @@ import { ContextGuard, type ContextGuardState, type ContextThresholds, getContex
 import { loadCustomAgents } from "./custom-agents.js";
 import { DEFAULT_AGENTS } from "./default-agents.js";
 import { detectEnv } from "./env.js";
+import { selectHelperFromRegistry } from "./helper-model-policy.js";
 import { buildMemoryBlock, buildReadOnlyMemoryBlock } from "./memory.js";
 import { createNestedSubagentTools, getMaxSubagentDepth, type NestedAgentManager } from "./nested-tools.js";
 import { projectReadScopes } from "./project-scope.js";
@@ -1106,15 +1107,28 @@ export async function runAgent(
     }
   }
 
-  // Resolve model: explicit option > config.model > parent model
-  const model = options.model ?? resolveDefaultModel(
+  // Resolve model: explicit option > config.model > subscription quota > parent.
+  // The quota pick runs only when nothing was pinned. A stale usage snapshot
+  // leaves the parent model in place.
+  let model = options.model ?? resolveDefaultModel(
     ctx.model, ctx.modelRegistry, agentConfig?.model,
   );
-
-  // Resolve thinking level: explicit option > agent config > parent session.
-  // Omitting createAgentSession.thinkingLevel falls through to settings
-  // (defaultThinkingLevel), which is not the Lead's session-only --thinking.
-  const thinkingLevel = options.thinkingLevel ?? agentConfig?.thinking ?? ctx.thinkingLevel;
+  let thinkingLevel = options.thinkingLevel ?? agentConfig?.thinking ?? ctx.thinkingLevel;
+  if (!options.model && !agentConfig?.model && !options.resumeSessionFile) {
+    const picked = selectHelperFromRegistry({
+      registry: ctx.modelRegistry,
+      parent: ctx.model,
+      parentThinking: ctx.thinkingLevel,
+      cwd: effectiveCwd,
+      now: Date.now(),
+    });
+    if (picked) {
+      model = picked.model;
+      if (options.thinkingLevel == null && agentConfig?.thinking == null && picked.thinking) {
+        thinkingLevel = picked.thinking;
+      }
+    }
+  }
 
   const disallowedSet = agentConfig?.disallowedTools
     ? new Set(agentConfig.disallowedTools)

@@ -22,6 +22,7 @@ import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-wor
 import { resumeAgent, runAgent, type ToolActivity } from "./agent-runner.js";
 import { getAgentConfig } from "./agent-types.js";
 import { type ContextGuardState, resolveContextThresholds } from "./context-guard.js";
+import { selectHelperFromRegistry } from "./helper-model-policy.js";
 import { syncEffectiveInvocation } from "./invocation-truth.js";
 import { assignHandle, handleBase, isReservedHandle } from "./mention.js";
 import { describeModel, describeRequestedModel, resolveModel } from "./model-resolver.js";
@@ -937,6 +938,24 @@ export class AgentManager {
     }
     const startedAt = Date.now();
     const config = getAgentConfig(type);
+    if (!options.model && !config?.model && !options.resumeSessionFile) {
+      const picked = selectHelperFromRegistry({
+        registry: ctx.modelRegistry,
+        parent: ctx.model,
+        parentThinking: ctx.thinkingLevel,
+        cwd: options.cwd ?? ctx.cwd,
+        now: Date.now(),
+      });
+      if (picked) {
+        options = {
+          ...options,
+          model: picked.model,
+          ...(options.thinkingLevel == null && !config?.thinking && picked.thinking
+            ? { thinkingLevel: picked.thinking }
+            : {}),
+        };
+      }
+    }
     const resolvedConfigModel = !options.model && config?.model && ctx.modelRegistry
       ? resolveModel(config.model, ctx.modelRegistry)
       : undefined;
