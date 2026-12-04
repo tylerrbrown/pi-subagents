@@ -974,7 +974,9 @@ export class AgentManager {
     const invocation: AgentInvocation = {
       ...options.invocation,
       ...(predictedModel ? describeModel(predictedModel) : {}),
-      thinking,
+      // A missing resolved level is not a level. Writing it here erased the
+      // caller's request, so the session write-back then stored the clamp.
+      ...(thinking !== undefined ? { thinking } : {}),
     };
     if (invocation.requestedModel === undefined && requestedModel) {
       Object.assign(invocation, ctx.modelRegistry
