@@ -123,19 +123,33 @@ describe("AgentManager — AWS model warnings", () => {
 
   it("does not warn when an inherited parent model is a subscription", async () => {
     const notify = vi.fn();
+    const previousHome = process.env.CLAUDE_HOME;
+    delete process.env.CLAUDE_HOME;
     const ctx = {
       cwd: "/tmp",
       ui: { notify },
-      model: { provider: "pi-sub-anthropic", id: "claude-opus-4-6" },
+      model: { provider: "pi-sub-anthropic", id: "claude-opus-4-6", reasoning: true },
+      modelRegistry: {
+        getAvailable: () => [],
+        getAll: () => [],
+        getProvider: (provider: string) => ({
+          auth: { oauth: { isSubscription: provider === "pi-sub-anthropic" } },
+        }),
+        isUsingOAuth: (entry: { provider: string }) => entry.provider === "pi-sub-anthropic",
+      },
     } as any;
     vi.mocked(runAgent).mockClear();
     resolvedRun();
     manager = new AgentManager();
 
-    const id = manager.spawn(mockPi, ctx, "general-purpose", "test", { description: "test" });
-    await manager.getRecord(id)!.promise;
-
-    expect(notify).not.toHaveBeenCalled();
+    try {
+      const id = manager.spawn(mockPi, ctx, "general-purpose", "test", { description: "test" });
+      await manager.getRecord(id)!.promise;
+      expect(notify).not.toHaveBeenCalled();
+    } finally {
+      if (previousHome === undefined) delete process.env.CLAUDE_HOME;
+      else process.env.CLAUDE_HOME = previousHome;
+    }
   });
 
   it("warns for a mixed-case AWS provider id", async () => {

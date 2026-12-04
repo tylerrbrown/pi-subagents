@@ -69,10 +69,10 @@ afterEach(() => {
   rmSync(destination, { recursive: true, force: true });
 });
 
-async function call(background: boolean) {
+async function call(background: boolean, parentModel: typeof paid = paid) {
   const context = ctx({
     cwd: parent,
-    model: paid,
+    model: parentModel,
     modelRegistry: {
       find: (provider: string, id: string) => [grok, paid].find((entry) => entry.provider === provider && entry.id === id),
       getAvailable: () => [grok, paid],
@@ -94,4 +94,26 @@ it.each([false, true])("unpinned Agent launch uses the parent allowlist (backgro
   await call(background);
   const model = vi.mocked(runAgent).mock.calls[0][3].model;
   expect(model).toMatchObject({ provider: "xai", id: "grok-4" });
+});
+
+it("refuses a launch when a nonempty allowlist matches no available model", async () => {
+  writeFileSync(join(parent, ".pi", "settings.json"), JSON.stringify({ enabledModels: ["xai/not-in-registry"] }));
+  await expect(call(false)).rejects.toThrow(/Refusing/);
+  expect(runAgent).not.toHaveBeenCalled();
+});
+
+it("refuses the subscription parent when that allowlist matches nothing", async () => {
+  writeFileSync(join(parent, ".pi", "settings.json"), JSON.stringify({ enabledModels: ["xai/not-in-registry"] }));
+  const stale = {
+    providers: {
+      grok: {
+        status: "ok",
+        observed_at: new Date(Date.now() - 7 * 60 * 60 * 1000).toISOString(),
+        limits: { weekly: { used_percent: 20, resets_at: new Date(Date.now() + 86_400_000).toISOString() } },
+      },
+    },
+  };
+  writeFileSync(join(home, "ops", "state", "sentinel-probe-llm-subscription-usage", "usage.json"), JSON.stringify(stale));
+  await expect(call(false, grok)).rejects.toThrow(/Refusing/);
+  expect(runAgent).not.toHaveBeenCalled();
 });

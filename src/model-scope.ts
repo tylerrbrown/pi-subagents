@@ -53,7 +53,9 @@ export function checkModelScope(args: {
   if (!scopeModelsEnabled || !model) return { kind: "ok" };
 
   const allowed = resolveEnabledModels(readEnabledModels(cwd), modelRegistry, cwd);
-  if (!allowed || isModelInScope(model, allowed)) return { kind: "ok" };
+  // An empty set means the patterns matched nothing. This check stays a no-op
+  // for unsupported forms (globs, bare ids). Helper selection does not.
+  if (!allowed || allowed.size === 0 || isModelInScope(model, allowed)) return { kind: "ok" };
 
   if (callerSupplied) {
     const list = [...allowed].sort().map(m => `  ${m}`).join("\n");

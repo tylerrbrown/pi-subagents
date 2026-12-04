@@ -116,6 +116,12 @@ describe("selectSubscriptionHelper", () => {
     expect(pickHelperEffort(model("xai", "grok-4"), "xhigh")).toBe("high");
     expect(pickHelperEffort(model("xai", "grok-4", { thinkingLevelMap: { xhigh: "xhigh" } }), "xhigh")).toBe("xhigh");
   });
+
+  it("clamps max to the next supported level unless the model maps max", () => {
+    expect(pickHelperEffort(model("xai", "grok-4"), "max")).toBe("high");
+    expect(pickHelperEffort(model("xai", "grok-4", { thinkingLevelMap: { max: null, xhigh: null } }), "max")).toBe("high");
+    expect(pickHelperEffort(model("xai", "grok-4", { thinkingLevelMap: { max: "max" } }), "max")).toBe("max");
+  });
 });
 
 describe("selectHelperFromRegistry", () => {
@@ -220,6 +226,41 @@ describe("chooseUnpinnedHelper", () => {
       setScopeModelsEnabled(false);
       rmSync(parent, { recursive: true, force: true });
       rmSync(destination, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a nonempty allowlist closed when no available model matches", () => {
+    const parent = mkdtempSync(join(tmpdir(), "helper-parent-"));
+    mkdirSync(join(parent, ".pi"), { recursive: true });
+    writeFileSync(join(parent, ".pi", "settings.json"), JSON.stringify({ enabledModels: ["xai/not-in-registry"] }));
+    setScopeModelsEnabled(true);
+    try {
+      const scoped = { ...registry, getAvailable: () => [grok, paid], getAll: () => [grok, paid] };
+      const freshGrok = usage({ grok: pool(20, soon) });
+      expect(selectHelperFromRegistry({
+        registry: scoped,
+        parent: grok,
+        cwd: parent,
+        now,
+        usage: freshGrok,
+      })).toBeUndefined();
+      expect(chooseUnpinnedHelper({
+        registry: scoped,
+        parent: grok,
+        cwd: parent,
+        now,
+        usage: freshGrok,
+      })).toEqual({ kind: "refused" });
+      expect(chooseUnpinnedHelper({
+        registry: scoped,
+        parent: grok,
+        cwd: parent,
+        now,
+        usage: usage({ grok: pool(20, soon, "2026-11-30T10:00:00Z") }),
+      })).toEqual({ kind: "refused" });
+    } finally {
+      setScopeModelsEnabled(false);
+      rmSync(parent, { recursive: true, force: true });
     }
   });
 });

@@ -217,11 +217,9 @@ export function selectHelperFromRegistry<T extends HelperModelSource>(args: {
     return undefined;
   }
   let models: T[] = available.filter((model) => subscriptionActive(args.registry, model));
-  const allowed = isScopeModelsEnabled()
-    ? resolveEnabledModels(readEnabledModels(args.cwd), args.registry as ModelRegistryRef, args.cwd)
-    : undefined;
+  const allowed = parentAllowlist(args.cwd, args.registry as ModelRegistryRef);
   if (allowed) models = models.filter((model) => isModelInScope(model, allowed));
-  const parent = args.parent && subscriptionActive(args.registry, args.parent) && (!allowed || isModelInScope(args.parent, allowed))
+  const parent = args.parent && subscriptionActive(args.registry, args.parent) && inParentAllowlist(args.parent, allowed)
     ? args.parent
     : undefined;
   return selectSubscriptionHelper({
@@ -266,15 +264,29 @@ function oauthRejects<T extends HelperModelSource>(
   }
 }
 
+/**
+ * Parent-project allowlist. Undefined means no allowlist. An empty set means
+ * a nonempty list matched no available model and stays closed.
+ */
+function parentAllowlist(cwd: string, registry: ModelRegistryRef): Set<string> | undefined {
+  if (!isScopeModelsEnabled()) return undefined;
+  const patterns = readEnabledModels(cwd);
+  if (!patterns || patterns.length === 0) return undefined;
+  const resolved = resolveEnabledModels(patterns, registry, cwd);
+  return resolved && resolved.size > 0 ? resolved : new Set();
+}
+
+function inParentAllowlist(model: HelperModelSource, allowed: Set<string> | undefined): boolean {
+  return allowed === undefined || isModelInScope(model, allowed);
+}
+
 function outsideParentScope(
   model: HelperModelSource,
   registry: ModelRegistryRef,
   cwd: string,
 ): boolean {
-  if (!isScopeModelsEnabled()) return false;
-  const allowed = resolveEnabledModels(readEnabledModels(cwd), registry, cwd);
-  if (!allowed) return false;
-  return !isModelInScope(model, allowed);
+  const allowed = parentAllowlist(cwd, registry);
+  return allowed !== undefined && !isModelInScope(model, allowed);
 }
 
 /**

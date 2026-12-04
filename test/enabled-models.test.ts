@@ -111,8 +111,8 @@ describe("resolveEnabledModels", () => {
     expect(resolveEnabledModels(undefined, makeRegistry())).toBeUndefined();
   });
 
-  it("returns undefined when no matches", () => {
-    expect(resolveEnabledModels(["nonexistent/foo"], makeRegistry())).toBeUndefined();
+  it("returns an empty set when a nonempty list matches nothing", () => {
+    expect(resolveEnabledModels(["nonexistent/foo"], makeRegistry())).toEqual(new Set());
   });
 
   it("skips empty string patterns", () => {
@@ -126,12 +126,12 @@ describe("resolveEnabledModels", () => {
     expect(result).toEqual(new Set(["google/gemma-4-31b-it"]));
   });
 
-  it("returns undefined when getAvailable returns empty array", () => {
+  it("returns an empty set when getAvailable returns no models", () => {
     const result = resolveEnabledModels(
       ["anthropic/claude-haiku-4-5"],
       makeRegistry(MODELS, []),
     );
-    expect(result).toBeUndefined();
+    expect(result).toEqual(new Set());
   });
 
   it("deduplicates duplicate patterns", () => {
@@ -163,14 +163,14 @@ describe("resolveEnabledModels", () => {
   });
 
   describe("no bare modelId or fuzzy matching", () => {
-    it("returns undefined for bare id (pi always writes provider/modelId)", () => {
+    it("returns an empty set for a bare id (pi always writes provider/modelId)", () => {
       const result = resolveEnabledModels(["gemma-4-31b-it"], makeRegistry());
-      expect(result).toBeUndefined();
+      expect(result).toEqual(new Set());
     });
 
-    it("returns undefined for bare substring patterns", () => {
+    it("returns an empty set for bare substring patterns", () => {
       const result = resolveEnabledModels(["Opus"], makeRegistry());
-      expect(result).toBeUndefined();
+      expect(result).toEqual(new Set());
     });
   });
 
