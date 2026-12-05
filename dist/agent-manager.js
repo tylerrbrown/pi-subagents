@@ -19,6 +19,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import { resumeAgent, runAgent } from "./agent-runner.js";
 import { getAgentConfig } from "./agent-types.js";
 import { resolveContextThresholds } from "./context-guard.js";
+import { chooseUnpinnedHelper, UNPINNED_HELPER_REFUSAL } from "./helper-model-policy.js";
 import { syncEffectiveInvocation } from "./invocation-truth.js";
 import { assignHandle, handleBase, isReservedHandle } from "./mention.js";
 import { describeModel, describeRequestedModel, resolveModel } from "./model-resolver.js";
@@ -702,6 +703,26 @@ export class AgentManager {
         }
         const startedAt = Date.now();
         const config = getAgentConfig(type);
+        if (!options.model && !config?.model && !options.resumeSessionFile) {
+            const choice = chooseUnpinnedHelper({
+                registry: ctx.modelRegistry,
+                parent: ctx.model,
+                parentThinking: ctx.thinkingLevel,
+                cwd: options.configCwd ?? ctx.cwd,
+                now: Date.now(),
+            });
+            if (choice?.kind === "refused")
+                throw new Error(UNPINNED_HELPER_REFUSAL);
+            if (choice?.kind === "selected") {
+                options = {
+                    ...options,
+                    model: choice.model,
+                    ...(options.thinkingLevel == null && !config?.thinking
+                        ? { thinkingLevel: choice.thinking }
+                        : {}),
+                };
+            }
+        }
         const resolvedConfigModel = !options.model && config?.model && ctx.modelRegistry
             ? resolveModel(config.model, ctx.modelRegistry)
             : undefined;
@@ -717,14 +738,17 @@ export class AgentManager {
             ?? (ctx.model ? describeModel(ctx.model).modelId : undefined);
         const thinking = options.thinkingLevel ?? config?.thinking ?? ctx.thinkingLevel;
         const invocation = {
-            ...(predictedModel ? describeModel(predictedModel) : {}),
-            thinking,
-            requestedThinking: thinking,
-            ...(requestedModel && ctx.modelRegistry
-                ? describeRequestedModel(requestedModel, ctx.modelRegistry)
-                : { requestedModel, requestedModelId: requestedModel }),
             ...options.invocation,
+            ...(predictedModel ? describeModel(predictedModel) : {}),
+            // A missing resolved level is not a level. Writing it here erased the
+            // caller's request, so the session write-back then stored the clamp.
+            ...(thinking !== undefined ? { thinking } : {}),
         };
+        if (invocation.requestedModel === undefined && requestedModel) {
+            Object.assign(invocation, ctx.modelRegistry
+                ? describeRequestedModel(requestedModel, ctx.modelRegistry)
+                : { requestedModel, requestedModelId: requestedModel });
+        }
         invocation.requestedThinking ??= thinking;
         const contextThresholds = resolveContextThresholds({ warn: options.contextWarnPercent, stop: options.contextStopPercent }, options.contextGuardState && { warn: options.contextGuardState.warnPercent, stop: options.contextGuardState.stopPercent }, undefined);
         const record = {

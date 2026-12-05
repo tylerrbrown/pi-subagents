@@ -136,27 +136,28 @@ export function createNestedSubagentTools(context) {
             });
             // Any explicit model input — caller param OR agent frontmatter — must
             // resolve. A pin that can't run fails loudly rather than silently dropping
-            // to the parent model; only an agent with no model override inherits.
-            let model = ctx.model;
+            // to the parent model. The inherited parent is left unset.
+            let explicitModel;
             if (invocation.modelInput) {
                 const resolvedModel = resolveModel(invocation.modelInput, ctx.modelRegistry);
                 if (typeof resolvedModel === "string")
                     return textResult(resolvedModel, true);
-                model = resolvedModel;
+                explicitModel = resolvedModel;
             }
-            // Same scopeModels policy as the top-level Agent tool — a nested spawn
-            // must not escape the allowlist. A "warn" verdict proceeds silently:
-            // child sessions have no UI surface to toast to.
-            const scopeVerdict = checkModelScope({
-                model,
-                cwd: context.configCwd,
-                modelRegistry: ctx.modelRegistry,
-                callerSupplied: invocation.modelFromParams,
-                agentLabel: config?.displayName ?? resolvedType,
-                modelInput: invocation.modelInput,
-            });
-            if (scopeVerdict.kind === "error")
-                return textResult(scopeVerdict.message, true);
+            // Same scopeModels policy as the top-level Agent tool for an explicit pin.
+            // A "warn" verdict proceeds silently: child sessions have no UI surface.
+            if (explicitModel) {
+                const scopeVerdict = checkModelScope({
+                    model: explicitModel,
+                    cwd: context.configCwd,
+                    modelRegistry: ctx.modelRegistry,
+                    callerSupplied: invocation.modelFromParams,
+                    agentLabel: config?.displayName ?? resolvedType,
+                    modelInput: invocation.modelInput,
+                });
+                if (scopeVerdict.kind === "error")
+                    return textResult(scopeVerdict.message, true);
+            }
             // The whole branch shares the root session's transcript directory; read it
             // off the owning parent rather than this child session's own id.
             const rootSessionId = context.manager.getRecord(context.parentAgentId)?.rootSessionId;
@@ -165,7 +166,7 @@ export function createNestedSubagentTools(context) {
                 ...(params.cwd !== undefined && { cwd: params.cwd }),
                 ...(work && { work, toolCallId }),
                 description: params.description,
-                model,
+                ...(explicitModel ? { model: explicitModel } : {}),
                 maxTurns: invocation.maxTurns,
                 isolated: invocation.isolated,
                 inheritContext: invocation.inheritContext,

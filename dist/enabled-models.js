@@ -19,7 +19,8 @@
  * In practice, pi's `/scoped-models` picker writes exact `provider/modelId`
  * entries, so the limitation is invisible for users who configure scope
  * through pi's UI. Hand-edited settings using globs or bare IDs will
- * produce an empty allowed set (scope check becomes a no-op).
+ * produce an empty set. That is not "no allowlist": nothing was eligible.
+ * `checkModelScope` still treats the empty set as a no-op. Helper selection keeps it closed.
  *
  * Example:
  *   enabledModels = ["anthropic/claude-sonnet-4-6", "anthropic/claude-opus-4-6"]
@@ -70,8 +71,8 @@ export function readEnabledModels(cwd) {
  * project and global settings.json files. Re-resolves when either file
  * changes or the patterns argument differs.
  *
- * Returns undefined when no patterns are provided or no patterns match
- * (scope check becomes a no-op at the call site).
+ * Returns undefined when no allowlist is configured. A nonempty list that
+ * matches no available model returns an empty set, which is still restrictive.
  */
 // Module-level cache — invalidated when either settings.json changes or patterns differ.
 let cachedAllowed;
@@ -110,11 +111,10 @@ export function resolveEnabledModels(patterns, registry, cwd = process.cwd()) {
             continue; // skip empty/whitespace
         resolveExact(trimmed, available, allowed);
     }
-    const result = allowed.size > 0 ? allowed : undefined;
     cachedHash = fileHash;
     cachedPatternsKey = patternsKey;
-    cachedAllowed = result;
-    return result;
+    cachedAllowed = allowed;
+    return allowed;
 }
 /**
  * True when `model` is in the allowed set. Centralizes the key format

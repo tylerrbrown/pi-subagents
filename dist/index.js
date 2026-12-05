@@ -2164,29 +2164,31 @@ Terse command-style prompts produce shallow, generic work.
             // Resolve model from agent config first; tool-call params only fill gaps.
             // Any explicit model input — caller param OR agent frontmatter — must
             // resolve. A pin that can't run is a loud failure, not a silent drop to
-            // the parent model; only an agent with no model override inherits.
-            let model = ctx.model;
+            // the parent model. Leave the inherited parent unset so a pin and a
+            // default stay distinct for the unpinned selector.
+            let explicitModel;
             if (resolvedConfig.modelInput) {
                 const resolved = resolveModel(resolvedConfig.modelInput, ctx.modelRegistry);
                 if (typeof resolved === "string")
                     return textResult(resolved);
-                model = resolved;
+                explicitModel = resolved;
             }
-            // Scope validation: the effective resolved model is checked against the
-            // user's enabledModels list. Policy (hard error vs warn-and-proceed) lives
-            // in model-scope.ts so the nested delegation tools apply the same rule.
-            const scopeVerdict = checkModelScope({
-                model,
-                cwd: ctx.cwd,
-                modelRegistry: ctx.modelRegistry,
-                callerSupplied: resolvedConfig.modelFromParams,
-                agentLabel: customConfig?.displayName ?? subagentType,
-                modelInput: resolvedConfig.modelInput,
-            });
-            if (scopeVerdict.kind === "error")
-                return textResult(scopeVerdict.message);
-            if (scopeVerdict.kind === "warn")
-                ctx.ui.notify(scopeVerdict.message, "warning");
+            // Scope validation for an explicit pin. An unpinned helper is filtered
+            // against the parent project's allowlist inside the selector.
+            if (explicitModel) {
+                const scopeVerdict = checkModelScope({
+                    model: explicitModel,
+                    cwd: ctx.cwd,
+                    modelRegistry: ctx.modelRegistry,
+                    callerSupplied: resolvedConfig.modelFromParams,
+                    agentLabel: customConfig?.displayName ?? subagentType,
+                    modelInput: resolvedConfig.modelInput,
+                });
+                if (scopeVerdict.kind === "error")
+                    return textResult(scopeVerdict.message);
+                if (scopeVerdict.kind === "warn")
+                    ctx.ui.notify(scopeVerdict.message, "warning");
+            }
             const thinking = resolvedConfig.thinking;
             const inheritContext = resolvedConfig.inheritContext;
             const runInBackground = resolvedConfig.runInBackground;
@@ -2220,7 +2222,7 @@ Terse command-style prompts produce shallow, generic work.
                 rec.outputFile = createOutputFilePath(ctx.cwd, agentId, ctx.sessionManager.getSessionId());
                 writeInitialEntry(rec.outputFile, agentId, params.prompt, ctx.cwd);
             };
-            const modelDescription = model ? describeModel(model) : {};
+            const modelDescription = explicitModel ? describeModel(explicitModel) : {};
             const effectiveMaxTurns = normalizeMaxTurns(resolvedConfig.maxTurns ?? getDefaultMaxTurns());
             try {
                 if (!params.resume)
@@ -2574,7 +2576,7 @@ Terse command-style prompts produce shallow, generic work.
                     toolCallId,
                     description: params.description,
                     name: params.name,
-                    model,
+                    ...(explicitModel ? { model: explicitModel } : {}),
                     maxTurns: effectiveMaxTurns,
                     contextWarnPercent: resolvedConfig.contextWarnPercent,
                     contextStopPercent: resolvedConfig.contextStopPercent,
@@ -2732,7 +2734,7 @@ Terse command-style prompts produce shallow, generic work.
                         toolCallId,
                         description: params.description,
                         name: params.name,
-                        model,
+                        ...(explicitModel ? { model: explicitModel } : {}),
                         maxTurns: effectiveMaxTurns,
                         contextWarnPercent: resolvedConfig.contextWarnPercent,
                         contextStopPercent: resolvedConfig.contextStopPercent,
