@@ -310,8 +310,8 @@ describe("issue #142: RPC handlers + subagents:ready are gated on session_start"
       const [held] = await agents("req-103-held");
       expect(held).toMatchObject({ status: "completed", notificationPending: true });
 
-      await new Promise((r) => setTimeout(r, 300));
-      expect(pi.sendMessage).toHaveBeenCalled();
+      // The idle wake fires after a 200ms hold; poll rather than race it under load.
+      await vi.waitFor(() => expect(pi.sendMessage).toHaveBeenCalled(), { timeout: 5000 });
       const [sent] = await agents("req-103-sent");
       expect(sent).not.toHaveProperty("notificationPending");
 

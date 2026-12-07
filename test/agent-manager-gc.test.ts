@@ -198,6 +198,9 @@ describe("AgentManager — record GC of nested children (#475)", () => {
     await manager.getRecord(id)!.promise;
     const record = manager.getRecord(id)!;
     record.completedAt = Date.now() - STALE;
+    // Consumed, so the 10-minute window applies. The fork holds an UNREAD
+    // result for an hour (gc-retention.test.ts covers that window).
+    record.resultConsumed = true;
     return { id, record, dispose };
   }
 
@@ -230,6 +233,7 @@ describe("AgentManager — record GC of nested children (#475)", () => {
     const parentId = spawnParent(false);
     await manager.getRecord(parentId)!.promise;
     manager.getRecord(parentId)!.completedAt = Date.now() - STALE;
+    manager.getRecord(parentId)!.resultConsumed = true;
     const { id, dispose } = await settledChild(parentId);
 
     await vi.advanceTimersByTimeAsync(TICK);

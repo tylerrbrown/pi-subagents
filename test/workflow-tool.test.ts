@@ -1141,7 +1141,8 @@ describe("SubagentWorkflow — agent files edited mid-session (#483)", () => {
         onSpawned?.("agent-1");
         return { id: "agent-1", record: record() };
       });
-    writeFileSync(join(hermetic.dir, ".pi", "agents", "scout.md"), scout("anthropic/model-b"));
+    // The fork loads agent definitions only from .claude/agents (hermeticDir writes them there).
+    writeFileSync(join(hermetic.dir, ".claude", "agents", "scout.md"), scout("anthropic/model-b"));
 
     const models = [modelA, modelB];
     const script = `${inlineScript}await agent("go", { agentType: "scout" });\n`;

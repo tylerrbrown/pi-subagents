@@ -70,6 +70,9 @@ describe("pi CLI, print mode", () => {
       "let n = 0; for (let i = 0; i < 1e12; i++) n += i;",
       "return n;",
     ].join("\n"));
+    // The fork keeps workflows off by default and reads project settings only.
+    mkdirSync(join(dir, ".pi"));
+    writeFileSync(join(dir, ".pi", "subagents.json"), JSON.stringify({ workflowsEnabled: true }));
 
     const { code, stdout, stderr } = await runPi(["-e", REPO, "-p", `--subagents-workflow-file=${script}`], dir);
 

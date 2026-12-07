@@ -52,6 +52,15 @@ describe.skipIf(LIVE)("subagents print-mode e2e (scripted faux, real pi-mono)", 
     }
   });
 
+  /** A project dir with workflows on; the fork keeps them off by default and reads project settings only. */
+  function workflowProject(prefix: string) {
+    const cwd = mkdtempSync(join(tmpdir(), prefix));
+    tmpDirs.push(cwd);
+    mkdirSync(join(cwd, ".pi"), { recursive: true });
+    writeFileSync(join(cwd, ".pi", "subagents.json"), JSON.stringify({ workflowsEnabled: true }));
+    return cwd;
+  }
+
   // The one assumption the model/thinking display rests on, checked against a
   // REAL AgentSession rather than a stub: that a child session exposes the model
   // it resolved and the level it settled on, and that the manager writes both
@@ -179,7 +188,7 @@ describe.skipIf(LIVE)("subagents print-mode e2e (scripted faux, real pi-mono)", 
       return started ? "Workflow started; waiting." : fauxToolCall("SubagentWorkflow", { script });
     };
 
-    run = await runPrintMode({ prompt: "go", hold: false, respond });
+    run = await runPrintMode({ prompt: "go", hold: false, respond, cwd: workflowProject("pi-gap-wf-") });
 
     expect(run.responseText).toContain("Parent relays: WF_DONE");
   });
@@ -203,7 +212,9 @@ describe.skipIf(LIVE)("subagents print-mode e2e (scripted faux, real pi-mono)", 
     };
 
     try {
-      run = await runPrintMode({ prompt: "Report the result.", hold: false, respond, flags: { [WORKFLOW_FILE_FLAG]: path } });
+      run = await runPrintMode({
+        prompt: "Report the result.", hold: false, respond, flags: { [WORKFLOW_FILE_FLAG]: path }, cwd: workflowProject("pi-flag-cwd-"),
+      });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -437,14 +448,16 @@ describe.skipIf(LIVE)("subagents print-mode e2e (scripted faux, real pi-mono)", 
     function projectDir(prefix: string) {
       const cwd = mkdtempSync(join(tmpdir(), prefix));
       tmpDirs.push(cwd);
-      mkdirSync(join(cwd, ".pi", "agents"), { recursive: true });
+      mkdirSync(join(cwd, ".pi"), { recursive: true });
+      // The fork loads agent definitions only from .claude/agents.
+      mkdirSync(join(cwd, ".claude", "agents"), { recursive: true });
       return cwd;
     }
 
     it("an agent's cache_retention frontmatter reaches its requests, not the parent's", async () => {
       const cwd = projectDir("subagents-cache-fm-");
       writeFileSync(
-        join(cwd, ".pi", "agents", "cache-spy.md"),
+        join(cwd, ".claude", "agents", "cache-spy.md"),
         "---\ndescription: Replies.\ncache_retention: short\n---\nReply ok.\n",
       );
 

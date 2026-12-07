@@ -76,7 +76,8 @@ describe("workflow completion on a stale pi", () => {
       // Render the run's card so a redraw handle (renderContext.invalidate) is
       // tracked for it — that handle is what notifyWorkflowFinished's
       // workflowCards.flush() calls, and the one that throws once stale.
-      const theme = { fg: (_cls: string, text: string) => text } as any;
+      // The fork's workflow card also styles bold segments.
+      const theme = { fg: (_cls: string, text: string) => text, bold: (text: string) => text } as any;
       booted.tools.get("SubagentWorkflow").renderResult(
         started, {}, theme, { isError: false, invalidate: throwIfStale },
       );
