@@ -16,6 +16,9 @@
  *   queues on Esc — and sent once the run has ended, starting a turn. Claude
  *   Code keeps an agent's completion queued through Esc the same way and runs
  *   it as soon as the interrupted turn stops.
+ * - Headless parent (print/JSON mode): nothing comes after the run settles, so
+ *   the parent's `agent_before_settle` waits for background work, `take`s what
+ *   is pending and returns it as an entry that continues the run.
  */
 /** How long an idle parent's notification is held before it is sent. */
 export const NOTIFICATION_HOLD_MS = 200;
@@ -24,6 +27,7 @@ export class CompletionOutbox {
     parentRunning;
     items = [];
     timer;
+    disposed = false;
     constructor(
     /** Delivers one message as a steer that triggers a turn when the parent is idle. */
     send, 
@@ -34,6 +38,10 @@ export class CompletionOutbox {
     }
     /** A newer completion of the same agent (a resume) replaces its pending one. */
     add(item) {
+        // Work stopped at session_shutdown settles after dispose; sending its
+        // notice would start a turn on the session being torn down.
+        if (this.disposed)
+            return;
         for (const id of item.ids)
             this.cancel(id);
         this.items.push(item);
@@ -47,6 +55,10 @@ export class CompletionOutbox {
         // it would sit in a queue pi is about to clear.
         if (stopReason !== "aborted" && stopReason !== "error")
             this.flush();
+    }
+    /** Whether a notification naming `id` is waiting to be sent. */
+    has(id) {
+        return this.items.some(item => item.ids.includes(id));
     }
     /** The agent's result was read: it must not also be notified. */
     cancel(id) {
@@ -63,6 +75,7 @@ export class CompletionOutbox {
             this.arm();
     }
     dispose() {
+        this.disposed = true;
         if (this.timer)
             clearTimeout(this.timer);
         this.timer = undefined;
@@ -75,19 +88,28 @@ export class CompletionOutbox {
             this.flush();
         }, NOTIFICATION_HOLD_MS);
     }
-    flush() {
+    /**
+     * Everything pending as one message, removed from the outbox without being
+     * sent — for a caller that delivers it itself, such as a headless parent's
+     * `agent_before_settle` boundary returning it as an entry.
+     */
+    take() {
         if (this.timer)
             clearTimeout(this.timer);
         this.timer = undefined;
         const items = this.items;
         this.items = [];
         const messages = items.map(item => item.build(item.ids));
-        if (messages.length === 0)
+        return messages.length > 0 ? combine(messages) : undefined;
+    }
+    flush() {
+        const message = this.take();
+        if (!message)
             return;
         // A send from a timer can outlive the session it was meant for (pi -p
         // tearing down): pi throws on the stale context, and nothing is left to tell.
         try {
-            this.send(combine(messages));
+            this.send(message);
         }
         catch { /* stale context */ }
     }

@@ -22,6 +22,7 @@ import { AgentManager, isTopLevelAgent } from "./agent-manager.js";
 import { getAgentConversation, getDefaultContextThresholds, getDefaultMaxTurns, getDefaultRunDeadlineMs, getGraceTurns, getRememberAgents, normalizeMaxTurns, resolveEffectiveContextThresholds, resolveEffectiveMaxTurns, SUBAGENT_TOOL_NAMES, setDefaultContextThresholds, setDefaultMaxTurns, setDefaultRunDeadlineMs, setGraceTurns, setRememberAgents, steerAgent } from "./agent-runner.js";
 import { rowDescription, sourceIndicator, sourceLegend } from "./agent-source-badge.js";
 import { BUILTIN_TOOL_NAMES, getAgentConfig, getAllTypes, getAvailableTypes, getConfig, getFallbackSubagent, isDefaultsDisabled, NO_FALLBACK, registerAgents, resolveEnabledType, resolveSpawnType, resolveType, setDefaultsDisabled, setFallbackSubagent } from "./agent-types.js";
+import { getCacheRetention, setCacheRetention } from "./cache-retention.js";
 import { inChildSessionContext } from "./child-context.js";
 import { CompletionOutbox } from "./completion-outbox.js";
 import { resolveContextThresholds } from "./context-guard.js";
@@ -42,7 +43,8 @@ import { SubagentScheduler } from "./schedule.js";
 import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
 import { applyAndEmitLoaded, loadSettings, type SubagentsSettings, saveAndEmitChanged, type ToolDescriptionMode } from "./settings.js";
 import { getFailureNote, getForegroundOutcomeNote, getStatusNote, partialOutputSuffix } from "./status-note.js";
-import { type AgentCapabilityAdditions, type AgentConfig, type AgentInvocation, type AgentMentionMode, type AgentRecord, type AgentTombstone, type JoinMode, type NotificationDetails, type StopReason, type SubagentType, type ThinkingLevel, type ViewerMarkdownMode, type WidgetMode } from "./types.js";
+import { toPublicAgentInfo } from "./subagent-info.js";
+import { type AgentCapabilityAdditions, type AgentConfig, type AgentInvocation, type AgentMentionMode, type AgentRecord, type AgentTombstone, type CacheRetentionSetting, type JoinMode, type NotificationDetails, type StopReason, type SubagentType, type ThinkingLevel, type ViewerMarkdownMode, type WidgetMode } from "./types.js";
 import { createMentionProvider, mentionRoster, type TypeInfo } from "./ui/agent-mention.js";
 import {
   type AgentActivity,
@@ -68,7 +70,7 @@ import { showSchedulesMenu } from "./ui/schedule-menu.js";
 import { selectItem } from "./ui/select-item.js";
 import { renderWorkflowCard, renderWorkflowEntryCard } from "./ui/workflow-card.js";
 import { openWorkflowFromFleet, showWorkflowsMenu, type WorkflowMenuDeps } from "./ui/workflow-menu.js";
-import { getLifetimeCost, getLifetimeTotal, getSessionContextPercent, type LifetimeUsage, PendingUsagePool, toReportedUsage } from "./usage.js";
+import { getLifetimeCost, getLifetimeTotal, getSessionContextPercent, type LifetimeUsage, PendingUsagePool } from "./usage.js";
 import { beginBlockingWait, endBlockingWait, getWaitCeilingMs, noteWaitOutcome, PARALLEL_JOIN_REFUSAL, resetBlockingWaits, setWaitCeilingMs, shouldRefuseRepeatJoin, waitWithCeiling } from "./wait-ceiling.js";
 import { retainedWorkSnapshots, validateWorkBinding, type WorkBinding, WorkBindingSchema } from "./work-lifecycle.js";
 import { decideWorkflowCollision, FOREIGN_WORKFLOW_TOOL_NAMES } from "./workflow/collisions.js";
@@ -81,10 +83,22 @@ import { runWorkflow } from "./workflow/runtime.js";
 import { resolveWorkflowScript } from "./workflow/saved.js";
 import { completeWorkflowTask, createWorkflowTask, failWorkflowTask, formatWorkflowNotification, resolveResumeTarget, updateWorkflowProgressBatch, type WorkflowTask, workflowResultText, workflowRunId } from "./workflow/task.js";
 import { fullWorkflowToolDescription } from "./workflow/tool-description.js";
+import { toWorkflowDetail, toWorkflowInfo, workflowArgs, workflowResult } from "./workflow-info.js";
 import { isWorktreeIsolationEnabled, setWorktreeIsolationEnabled } from "./worktree.js";
 import { escapeXml } from "./xml.js";
 
 // ---- Shared helpers ----
+
+/**
+ * Payload for the announce events (`created`, `started`, `compacted`). A
+ * Work-launched agent keeps the type and description these events always
+ * carried for it, beside its launch identity; terminal and steered events use
+ * `toPublicAgentInfo` alone and stay redacted.
+ */
+function announceInfo(record: AgentRecord) {
+  const info = toPublicAgentInfo(record);
+  return record.workLaunch ? { ...info, type: record.type, description: record.description } : info;
+}
 
 /** Tool execute return value for a text response. */
 function textResult(msg: string, details?: AgentDetails) {
@@ -645,37 +659,62 @@ export default function (pi: ExtensionAPI) {
   }
 
   function canFlushNotifications(): boolean {
-    if (!currentCtx) return false;
+    if (!currentCtx || headlessDraining) return false;
     return (currentCtx.isIdle?.() ?? true) && !(currentCtx.hasPendingMessages?.() ?? false);
+  }
+
+  /** The bounded wake message for every pending, unclaimed completion, or undefined. */
+  function buildPendingNotification(): { ids: string[]; content: string; details: NotificationDetails } | undefined {
+    const records = [...pendingNotificationIds]
+      .filter(id => !consumedNotificationIds.has(id) && !claimedNotificationIds.has(id))
+      .map(id => persistedRecords.get(id))
+      .filter((record): record is PersistedAgentRecord => record !== undefined);
+    if (records.length === 0) return undefined;
+
+    const selected = records.slice(0, MAX_NOTIFICATION_RECORDS);
+    const notifications = selected.map(record => formatTaskNotification(record, showCost)).join("\n\n");
+    const [first, ...rest] = selected;
+    const details = buildNotificationDetails(first);
+    if (rest.length > 0) details.others = rest.map(record => buildNotificationDetails(record));
+    const ids = records.map(record => record.id);
+    const omitted = records.length - selected.length;
+    const omission = omitted > 0
+      ? ` ${omitted} omitted from this bounded wake; retrieve every result with the agent IDs returned by Agent.`
+      : "";
+    const content = `Background agent completion${records.length === 1 ? "" : "s"}: ${records.length} finished.${omission}\n\n${notifications}\n\nUse get_subagent_result for full output.`;
+    if (content.length > MAX_NOTIFICATION_CHARS) return undefined;
+    return { ids, content, details };
+  }
+
+  /**
+   * Claim the pending wake for a caller that delivers it itself — the headless
+   * drain returning it as an entry. Same append-before-deliver ledger
+   * transition as the idle wake; undefined when nothing is pending or the
+   * claim could not be recorded (the completions then stay pending).
+   */
+  function claimPendingNotification(): { content: string; details: NotificationDetails } | undefined {
+    const wake = buildPendingNotification();
+    if (!wake) return undefined;
+    try {
+      appendNotificationTransition("wake_claimed", wake.ids);
+    } catch {
+      return undefined;
+    }
+    applyNotificationTransition("wake_claimed", wake.ids);
+    return { content: wake.content, details: wake.details };
   }
 
   function flushPendingNotifications(): void {
     if (notificationFlushActive || pendingNotificationIds.size === 0 || !canFlushNotifications()) return;
     notificationFlushActive = true;
     try {
-      const records = [...pendingNotificationIds]
-        .filter(id => !consumedNotificationIds.has(id) && !claimedNotificationIds.has(id))
-        .map(id => persistedRecords.get(id))
-        .filter((record): record is PersistedAgentRecord => record !== undefined);
-      if (records.length === 0) return;
-
-      const selected = records.slice(0, MAX_NOTIFICATION_RECORDS);
-      const notifications = selected.map(record => formatTaskNotification(record, showCost)).join("\n\n");
-      const [first, ...rest] = selected;
-      const details = buildNotificationDetails(first);
-      if (rest.length > 0) details.others = rest.map(record => buildNotificationDetails(record));
-      const ids = records.map(record => record.id);
-      const omitted = records.length - selected.length;
-      const omission = omitted > 0
-        ? ` ${omitted} omitted from this bounded wake; retrieve every result with the agent IDs returned by Agent.`
-        : "";
-      const content = `Background agent completion${records.length === 1 ? "" : "s"}: ${records.length} finished.${omission}\n\n${notifications}\n\nUse get_subagent_result for full output.`;
-      if (content.length > MAX_NOTIFICATION_CHARS) return;
+      const wake = buildPendingNotification();
+      if (!wake) return;
 
       // Ponytail: append-before-send provides at-most-once wake attempts, not a
       // receipt; Pi-core idempotency keys/receipts are the exactly-once upgrade.
       try {
-        appendNotificationTransition("wake_claimed", ids);
+        appendNotificationTransition("wake_claimed", wake.ids);
       } catch {
         wakeRetryAttempts++;
         if (wakeRetryAttempts < MAX_NOTIFICATION_RETRIES) {
@@ -684,13 +723,13 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       wakeRetryAttempts = 0;
-      applyNotificationTransition("wake_claimed", ids);
+      applyNotificationTransition("wake_claimed", wake.ids);
       try {
         pi.sendMessage<NotificationDetails>({
           customType: "subagent-notification",
-          content,
+          content: wake.content,
           display: true,
-          details,
+          details: wake.details,
         }, { triggerTurn: true });
       } catch { /* the durable wake claim prevents an unsafe duplicate attempt */ }
     } finally {
@@ -784,66 +823,31 @@ export default function (pi: ExtensionAPI) {
     widget.update();
   }
 
-  /** Helper: build event data for lifecycle events from an AgentRecord. */
-  function buildEventData(record: AgentRecord) {
-    if (record.workLaunch) {
-      const { launchKey, parentSessionId, invocationId, childSessionId, work } = record.workLaunch;
-      return { id: record.id, launchKey, parentSessionId, invocationId, childSessionId, work, status: record.status };
-    }
-    const durationMs = record.completedAt ? record.completedAt - record.startedAt : Date.now() - record.startedAt;
-    // All three fields are lifetime-accumulated (Σ over every assistant message_end),
-    // so they survive compaction together — input + output ≤ total always.
-    // tokens is omitted when nothing was ever produced (e.g. agent errored before
-    // any message_end fired), preserving prior payload shape.
-    const u = record.lifetimeUsage;
-    const total = getLifetimeTotal(u);
-    const tokens = total > 0
-      ? { input: u.input, output: u.output, total }
-      : undefined;
-    // The whole run's spend as a pi `Usage` — pi's convention for handing spend
-    // to a consumer, so `usage.cost.total` and `usage.cacheRead` are where a
-    // listener already expects them and anything pi adds to `Usage` arrives
-    // without a change here. Omitted when nothing was spent, so "spent nothing"
-    // and "never ran" stay distinguishable. Ungated by `showCost`: that setting
-    // governs what a human is shown, not what the event carries.
-    //
-    // `tokens` above is the other convention, kept as it shipped: a flat view
-    // model like pi's own `SessionStats`, carrying the DISPLAY total, which
-    // excludes cacheRead (#38). The two answer different questions and neither
-    // derives from the other.
-    const usage = toReportedUsage(u);
-    return {
-      id: record.id,
-      type: record.type,
-      description: record.description,
-      result: record.result,
-      error: record.error,
-      status: record.status,
-      toolUses: record.toolUses,
-      durationMs,
-      tokens,
-      usage,
-    };
-  }
-
   // Background completion: route through group join or send individual nudge
   const manager = new AgentManager((record) => {
-    // Nested children report only through their owning parent's scoped tools.
-    // A timed-out switch may also detach a non-cooperative child record; ignore
-    // its eventual late callback rather than appending it into the next session.
-    if (!isTopLevelAgent(record) || manager.getRecord(record.id) !== record) return;
-    noteWaitOutcome("settled");
+    // A timed-out switch may detach a non-cooperative child record; ignore its
+    // eventual late callback rather than emitting or appending it into the next
+    // session.
+    if (manager.getRecord(record.id) !== record) return;
 
-    // Emit lifecycle event based on terminal status
+    // The lifecycle events cover every agent, owned ones included: they carry
+    // `parentAgentId` / `workflowId`, so a listener that wants only the
+    // session's own agents filters on those (#442). Work-launched agents carry
+    // only their launch identity (toPublicAgentInfo).
     const isError = record.status === "error" || record.status === "stopped" || record.status === "aborted" || record.status === "timeout";
-    const eventData = buildEventData(record);
+    const eventData = toPublicAgentInfo(record);
     if (record.status === "skipped") {
       pi.events.emit("subagents:skipped", eventData);
-    } else if (isError) {
-      pi.events.emit("subagents:failed", eventData);
     } else {
-      pi.events.emit("subagents:completed", eventData);
+      pi.events.emit(isError ? "subagents:failed" : "subagents:completed", eventData);
     }
+
+    // Everything below is for the session's own agents only. Owned children —
+    // nested, or a workflow's — report to the model through their owner: the
+    // parent's scoped tools, or the workflow's card, notification and dialog.
+    // Keep them out of the transcript, notification, and UI channels.
+    if (!isTopLevelAgent(record)) return;
+    noteWaitOutcome("settled");
 
     // Persistence is the eligibility boundary. A failed append must not escape
     // the manager completion callback and must never wake from uncommitted data.
@@ -862,7 +866,17 @@ export default function (pi: ExtensionAPI) {
 
     finishPersistedCompletion(record);
   }, undefined, (record) => {
-    if (!isTopLevelAgent(record)) return;
+    if (!isTopLevelAgent(record)) {
+      // An owned agent never queues (it takes no pool slot) and has no
+      // `subagents:created` emit site of its own, so it is announced here, the
+      // moment it starts: a startup that fails first leaves no record and so
+      // announces nothing. A resume re-announces the id, as a detached
+      // top-level resume does.
+      const info = announceInfo(record);
+      pi.events.emit("subagents:created", info);
+      pi.events.emit("subagents:started", info);
+      return;
+    }
     // Agent-tool spawns refresh these surfaces in their tool handler, but RPC
     // and scheduler spawns enter through the manager directly.
     if (currentCtx?.hasUI) {
@@ -872,18 +886,11 @@ export default function (pi: ExtensionAPI) {
       fleet.update();
     }
     // Emit started event when agent transitions to running (including from queue)
-    pi.events.emit("subagents:started", {
-      id: record.id,
-      type: record.type,
-      description: record.description,
-    });
+    pi.events.emit("subagents:started", announceInfo(record));
   }, (record, info) => {
-    if (!isTopLevelAgent(record)) return;
     // Emit compacted event when agent's session compacts (preserves count on record).
     pi.events.emit("subagents:compacted", {
-      id: record.id,
-      type: record.type,
-      description: record.description,
+      ...announceInfo(record),
       reason: info.reason,
       tokensBefore: info.tokensBefore,
       compactionCount: record.compactionCount,
@@ -1119,7 +1126,24 @@ export default function (pi: ExtensionAPI) {
           spawn: spawnTopLevel,
           awaitStartup: (id) => manager.awaitStartup(id),
           getRecord: (id) => manager.getRecord(id),
+          listAgents: () => manager.listAgents(),
+          isNotificationPending: (id) => {
+            const record = manager.getRecord(id);
+            // Owned agents are never notified, and a read result never will be.
+            if (!record || !isTopLevelAgent(record) || record.resultConsumed || record.isBackground === false) return false;
+            if (record.status === "running" || record.status === "queued") return false;
+            // Already woken or read through the durable notification ledger.
+            if (claimedNotificationIds.has(id) || consumedNotificationIds.has(id)) return false;
+            // The places a settled agent's completion waits in this fork: the
+            // durable pending set an idle wake drains, a `group` holding it for
+            // its siblings, a parallel batch not finalized yet, and a snapshot
+            // append still being retried.
+            return pendingNotificationIds.has(id) || groupJoin.isHolding(id)
+              || currentBatchAgents.some(agent => agent.id === id) || snapshotRetries.has(id);
+          },
           abort: (id) => manager.abort(id, "rpc"),
+          waitForSettled: (id, timeoutMs) => manager.waitForSettled(id, timeoutMs),
+          isSettling: (id) => manager.isSettling(id),
           consumeResult: (id) => {
             const record = resolveAgentRef(id);
             if (!record || !isTopLevelAgent(record)) return false;
@@ -1131,6 +1155,16 @@ export default function (pi: ExtensionAPI) {
             record.resultConsumed = true;
             return true;
           },
+        },
+        // Read-only snapshots of workflow runs, for `workflow_get` / `workflow_list`.
+        // A run is top-level, so there is no ownership to guard. `get` carries the
+        // live per-agent detail; `list` is summaries only.
+        workflows: {
+          get: (id) => {
+            const task = workflowTasks.get(id);
+            return task ? toWorkflowDetail(task) : undefined;
+          },
+          list: () => [...workflowTasks.values()].map(task => toWorkflowInfo(task)),
         },
       });
       // Broadcast readiness so extensions loaded alongside us can discover us.
@@ -1238,7 +1272,7 @@ export default function (pi: ExtensionAPI) {
         // this message is still relayed even if the LLM read its last answer.
         record.resultConsumed = false;
         manager.steer(record.id, mention.message);
-        pi.events.emit("subagents:steered", { id: record.id, ...(!record.workLaunch && { message: mention.message }) });
+        pi.events.emit("subagents:steered", { ...toPublicAgentInfo(record), ...(!record.workLaunch && { message: mention.message }) });
         ctx.ui.notify(`Sent to ${target}`, "info");
         return { action: "handled" };
       }
@@ -1462,8 +1496,19 @@ export default function (pi: ExtensionAPI) {
 
   // On shutdown, abort all agents immediately and clean up. Idempotent because
   // hosts may deliver shutdown after a completed session switch.
-  pi.on("session_shutdown", () => {
+  pi.on("session_shutdown", (event, ctx) => {
     if (shutdownPromise) return shutdownPromise;
+    // `pi -p` with no prompt never starts a run, so a flag workflow has no turn
+    // to report into and is stopped below. Claude Code's `-p` refuses to run
+    // without input; say so rather than stop it silently.
+    if (workflowRuns.size > 0 && !runStarted && event.reason === "quit" && isHeadless(ctx)) {
+      process.stderr.write(
+        `[pi-subagents] --${WORKFLOW_FILE_FLAG} under -p needs a prompt; workflow stopped. ` +
+          `Example: pi -p --${WORKFLOW_FILE_FLAG}=x.js "Report the result."
+`,
+      );
+    }
+    sessionEnded = true;
     shutdownPromise = (async () => {
       if (sessionSwitchPromise) await sessionSwitchPromise;
       invalidateNotificationTimer();
@@ -1471,6 +1516,10 @@ export default function (pi: ExtensionAPI) {
       rpcHandle?.unsubStop();
       rpcHandle?.unsubPing();
       rpcHandle?.unsubConsume();
+      rpcHandle?.unsubGet();
+      rpcHandle?.unsubList();
+      rpcHandle?.unsubWorkflowGet();
+      rpcHandle?.unsubWorkflowList();
       rpcHandle = undefined;
       currentCtx = undefined;
       // Only release the global slot if this activation claimed it — a child
@@ -1481,6 +1530,7 @@ export default function (pi: ExtensionAPI) {
       scheduler.stop();
       for (const task of workflowTasks.values()) task.abortController.abort();
       workflowTasks.clear();
+      workflowRuns.clear();
       manager.abortAll("shutdown");
       if (ownsManagerRegistry) resetBlockingWaits();
       groupJoin.dispose();
@@ -1531,12 +1581,7 @@ export default function (pi: ExtensionAPI) {
       // detached resume re-announces an existing id.
       const record = manager.getRecord(id);
       if (record) {
-        pi.events.emit("subagents:created", {
-          id,
-          type: record.type,
-          description: record.description,
-          isBackground: true,
-        });
+        pi.events.emit("subagents:created", { ...announceInfo(record), isBackground: true });
       }
     }
     if (sent > 0) {
@@ -1809,12 +1854,7 @@ export default function (pi: ExtensionAPI) {
     // spawned with), so report the record's own identity — a "created"
     // event carrying the caller's type would re-register the agent under
     // the wrong one in cross-extension mirrors keyed by id.
-    pi.events.emit("subagents:created", {
-      id,
-      type: existing.type,
-      description: existing.description,
-      isBackground: true,
-    });
+    pi.events.emit("subagents:created", { ...announceInfo(existing), isBackground: true });
 
     return record;
   }
@@ -1837,6 +1877,112 @@ export default function (pi: ExtensionAPI) {
     outbox.onTurnEnd(event.message.role === "assistant" ? event.message.stopReason : undefined);
   });
   pi.on("agent_end", () => outbox.onAgentEnd());
+
+  // ---- Headless drain (print / JSON mode) ----
+  // Nothing follows a headless parent's run: pi prints its last message and
+  // disposes the session, and `session_shutdown` stops whatever is still
+  // running. So the run's last boundary waits for background work and returns
+  // the completions as entries that continue the run — the model reacts in a
+  // turn of its own, as with Claude Code's `-p`. TUI and RPC keep the session
+  // open, so their completions start a turn through the durable notification
+  // ledger (agents) and the outbox (workflows) as usual.
+  //
+  // Fork: agent completions do not travel through the outbox here. They wait
+  // in the persisted ledger (`pendingNotificationIds`), so the drain claims
+  // them with the same `wake_claimed` transition an idle wake records, and the
+  // idle wake stays off while the drain owns delivery.
+  let headlessWaitMinutes = 0;
+  /** A `-p` with no prompt never starts a run, so nothing can drain into one. */
+  let runStarted = false;
+  /** Set by `session_shutdown`, which stops every workflow; one settling afterwards has no session to report to. */
+  let sessionEnded = false;
+  /** True while `agent_before_settle` is waiting: the drain, not the idle wake, delivers completions. */
+  let headlessDraining = false;
+  const isHeadless = (ctx: ExtensionContext) => ctx.mode === "print" || ctx.mode === "json";
+  const hasBackgroundWork = () => manager.hasRunning() || workflowRuns.size > 0;
+  const allBackgroundWorkSettled = () => Promise.allSettled([manager.waitForAll(), ...workflowRuns]);
+  function describeBackgroundWork(): string {
+    const agents = manager.listAgents()
+      .filter(r => isTopLevelAgent(r) && (r.status === "running" || r.status === "queued")).length;
+    return [
+      agents > 0 ? `${agents} agent${agents === 1 ? "" : "s"}` : "",
+      workflowRuns.size > 0 ? `${workflowRuns.size} workflow${workflowRuns.size === 1 ? "" : "s"}` : "",
+    ].filter(Boolean).join(", ");
+  }
+
+  pi.on("agent_start", () => { runStarted = true; });
+
+  pi.on("agent_before_settle", async (event, ctx) => {
+    if (!isHeadless(ctx) || !hasBackgroundWork()) return;
+    // A failed or aborted final turn ends the run; forcing a continuation into
+    // it would reopen a run pi is tearing down (mirrors CompletionOutbox.onTurnEnd,
+    // which suppresses on "aborted"/"error"). pi already short-circuits the abort
+    // case before this boundary; guarding it too is harmless and symmetric.
+    if (event.outcome !== "completed") return;
+    process.stderr.write(
+      `[pi-subagents] Waiting for background work to finish (${describeBackgroundWork()}). Press Ctrl+C to exit now.\n`,
+    );
+    headlessDraining = true;
+    // Per drain, as Claude Code measures from when the session last went idle.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const ceiling = headlessWaitMinutes > 0
+      ? new Promise<"ceiling">(resolve => { timer = setTimeout(() => resolve("ceiling"), headlessWaitMinutes * 60_000); })
+      : undefined;
+    try {
+      // Loops: a workflow starts agents, and a finished agent starts a queued one.
+      while (hasBackgroundWork()) {
+        const settled = allBackgroundWorkSettled();
+        if ((await (ceiling ? Promise.race([settled, ceiling]) : settled)) !== "ceiling") continue;
+        process.stderr.write(
+          `[pi-subagents] Background work still running after ${headlessWaitMinutes} min (${describeBackgroundWork()}); ` +
+            "stopping it. Set headlessWaitMinutes to 0 to wait indefinitely.\n",
+        );
+        for (const task of workflowTasks.values()) task.abortController.abort();
+        manager.abortAll("shutdown");
+        // The stderr line is the report: do not spend a turn on the "stopped"
+        // notifications. Workflow notices are dropped; agent completions stay
+        // pending in the durable ledger for a reopened session, unclaimed.
+        await allBackgroundWorkSettled();
+        cancelNotificationTimer();
+        outbox.take();
+        return;
+      }
+      // Completions settled during the wait may still be inside a parallel
+      // batch the last turn_end has not routed yet.
+      if (currentBatchAgents.length > 0) {
+        if (batchFinalizeTimer) clearTimeout(batchFinalizeTimer);
+        finalizeBatch();
+      }
+      cancelNotificationTimer();
+      drainSnapshotPersistenceRetries();
+    } finally {
+      clearTimeout(timer);
+      headlessDraining = false;
+    }
+    const entries = [...event.entries];
+    const agents = claimPendingNotification();
+    if (agents) {
+      entries.push({
+        type: "custom_message" as const,
+        customType: "subagent-notification",
+        content: agents.content,
+        display: true,
+        details: agents.details,
+      });
+    }
+    const workflows = outbox.take();
+    if (workflows) {
+      entries.push({
+        type: "custom_message" as const,
+        customType: "subagent-notification",
+        content: workflows.content,
+        display: true,
+        details: workflows.details,
+      });
+    }
+    if (entries.length === event.entries.length) return;
+    return { entries, continue: true };
+  });
 
   /** Build the full type list text dynamically from available agents only. */
   const buildTypeListText = () => {
@@ -1883,6 +2029,7 @@ export default function (pi: ExtensionAPI) {
       setGraceTurns,
       setRunDeadlineMs: setDefaultRunDeadlineMs,
       setWaitCeilingMs,
+      setHeadlessWaitMinutes: (n) => { headlessWaitMinutes = Math.max(0, n); },
       setDefaultJoinMode,
       setBackgroundByDefault,
       setSchedulingEnabled,
@@ -1893,6 +2040,7 @@ export default function (pi: ExtensionAPI) {
       setFleetView: setFleetViewEnabled,
       setAgentMentions: setAgentMentionMode,
       setRememberAgents,
+      setCacheRetention,
       setWidgetMode: setWidgetMode,
       setOutputTranscript: setOutputTranscriptDefault,
       setWorktreeIsolation: setWorktreeIsolationEnabled,
@@ -2811,13 +2959,7 @@ Terse command-style prompts produce shallow, generic work.
         fleet.ensureTimer();
         fleet.update();
 
-        // Emit created event
-        pi.events.emit("subagents:created", {
-          id,
-          type: subagentType,
-          description: params.description,
-          isBackground: true,
-        });
+        if (record) pi.events.emit("subagents:created", { ...announceInfo(record), isBackground: true });
 
         return backgroundResult(id, record);
       }
@@ -3061,6 +3203,21 @@ Terse command-style prompts produce shallow, generic work.
   const workflowTasks = new Map<string, WorkflowTask>();
 
   /**
+   * Detached runs until each has settled AND handed its result to the outbox —
+   * what a headless parent's drain waits on. `workflowTasks` keeps finished
+   * runs for their cards, and between stages a run has no agent in the
+   * manager, so neither can say whether a run is still going.
+   */
+  const workflowRuns = new Set<Promise<void>>();
+  function trackWorkflowRun(run: Promise<void>): void {
+    workflowRuns.add(run);
+    // `.catch` backstop: runWorkflowTask and notifyWorkflowFinished are both
+    // non-throwing by contract, but this guarantees a detached run can never
+    // surface as an unhandled rejection even if a future throw slips in.
+    void run.finally(() => workflowRuns.delete(run)).catch(() => {});
+  }
+
+  /**
    * Workflow runs as the fleet list wants them.
    *
    * Mapped here rather than handing `WorkflowTask` over the seam: the list is
@@ -3088,10 +3245,29 @@ Terse command-style prompts produce shallow, generic work.
    * Run a task to completion against the real manager, settling the record
    * either way. Never rejects: a run that cannot start (bad `meta`, oversized
    * source, non-JSON `args`) is a failed workflow, and both callers here are
-   * detached — a rejection would surface as an unhandled one.
+   * detached — a rejection would surface as an unhandled one, and would end a
+   * headless drain's wait early.
    */
   async function runWorkflowTask(ctx: ExtensionContext, task: WorkflowTask): Promise<void> {
+    // This function must never reject (both callers are detached). The payload
+    // is built inside the guard as well as emitted there: a stale `pi` throws
+    // on emit after a session replacement, and either throw would otherwise
+    // surface as an unhandled rejection.
+    const announce = (event: string, build: () => unknown) => {
+      try {
+        pi.events.emit(event, build());
+      } catch {
+        /* stale `pi`, or a payload that could not be built */
+      }
+    };
+    // Bracket the run on the bus. The per-agent detail between these is pulled
+    // on demand via `subagents:rpc:workflow_get`, not pushed — `onProgress`
+    // fires per tool call and message per agent, too hot for the bus.
+    announce("subagents:workflow_started", () => ({ ...toWorkflowInfo(task), ...workflowArgs(task) }));
     try {
+      // Pick up agent files edited mid-session, as the Agent tool and RPC spawns do
+      // (#483). Once per run rather than per child, so a fan-out costs one sweep.
+      reloadCustomAgents();
       const result = await runWorkflow({
         script: task.script,
         args: task.args,
@@ -3119,6 +3295,19 @@ Terse command-style prompts produce shallow, generic work.
     } catch (err) {
       failWorkflowTask(task, err instanceof Error ? err.message : String(err));
     }
+    announce("subagents:workflow_settled", () => ({ ...toWorkflowInfo(task), ...workflowResult(task) }));
+  }
+
+  /**
+   * Repaint the widget and fleet list after a run settles. These
+   * touch the captured pi UI context, which throws once the session that owned
+   * it is replaced (/new, /reload — #309); the caller's delivery still proceeds.
+   */
+  function redrawWorkflowSurfaces(): void {
+    try {
+      widget.update();
+      fleet.update();
+    } catch { /* stale pi: the session these would redraw is gone */ }
   }
 
   /**
@@ -3127,8 +3316,7 @@ Terse command-style prompts produce shallow, generic work.
    * boundary — rendered by the existing `subagent-notification` renderer.
    */
   function notifyWorkflowFinished(task: WorkflowTask) {
-    widget.update();
-    fleet.update();
+    redrawWorkflowSurfaces();
     const result = workflowResultText(task);
     const message = {
       content: formatWorkflowNotification(task),
@@ -3303,7 +3491,7 @@ Terse command-style prompts produce shallow, generic work.
 
       // Background, like Claude Code: the id comes back now and the run keeps
       // going without the tool call.
-      void runWorkflowTask(ctx, task).then(() => notifyWorkflowFinished(task));
+      trackWorkflowRun(runWorkflowTask(ctx, task).then(() => notifyWorkflowFinished(task)));
 
       return {
         content: [{
@@ -3456,21 +3644,45 @@ Terse command-style prompts produce shallow, generic work.
     fleet.update();
     report(`Running workflow ${meta.name}…`, "info");
 
-    // Detached: session_start is awaited by the host, and a workflow can run for
-    // minutes — blocking here would hold the whole session's startup.
-    void runWorkflowTask(ctx, task).then(() => {
+    // Detached, alongside the session like a user's own turns: session_start is
+    // awaited by the host, and a workflow can run for minutes. When it finishes
+    // it notifies the model through the same outbox a background SubagentWorkflow
+    // uses, so the model can react — under `-p` the headless drain keeps the run
+    // open until then.
+    trackWorkflowRun(runWorkflowTask(ctx, task).then(() => {
+      // Stopped by session_shutdown: the session is gone, so there is no card
+      // to save and no model to tell.
+      if (sessionEnded) return;
       // No tool call to attach a result card to, so the card becomes a session
-      // entry (same layout), and the outcome is handed to the model as context
-      // for its next turn rather than forcing one.
-      pi.appendEntry<WorkflowEntryData>(WORKFLOW_ENTRY_TYPE, workflowEntryData(task));
-      pi.sendMessage({
-        customType: "workflow-result",
-        content: formatWorkflowNotification(task),
-        display: false,
-      }, { deliverAs: "nextTurn" });
-      widget.update();
-      fleet.update();
-    });
+      // entry (same layout). A run that settles after /new or /reload holds a
+      // stale `pi`, which throws on append (#309); each delivery below is
+      // guarded too, so the whole settle is stale-safe.
+      try {
+        pi.appendEntry<WorkflowEntryData>(WORKFLOW_ENTRY_TYPE, workflowEntryData(task));
+      } catch (err) {
+        console.warn(
+          `[pi-subagents] Workflow ${meta.name} finished, but its result card could not be saved: ` +
+            (err instanceof Error ? err.message : String(err)),
+        );
+      }
+      if (isHeadless(ctx)) {
+        // -p / JSON: no user turn follows, so the drain delivers this — route it
+        // through the outbox the drain consumes.
+        notifyWorkflowFinished(task);
+      } else {
+        // Interactive: a user-launched startup workflow is not a reply to
+        // anything. Hand its result to the model as context for the next user
+        // turn rather than waking an idle session (#341 needs the outbox only
+        // under -p; the SubagentWorkflow tool, being model-initiated, still does).
+        redrawWorkflowSurfaces();
+        try {
+          pi.sendMessage(
+            { customType: "workflow-result", content: formatWorkflowNotification(task), display: false },
+            { deliverAs: "nextTurn" },
+          );
+        } catch { /* stale pi */ }
+      }
+    }));
   }
 
   // ---- get_subagent_result tool ----
@@ -3643,14 +3855,14 @@ Terse command-style prompts produce shallow, generic work.
         // Session not ready yet — queue the steer for delivery once initialized
         if (!record.pendingSteers) record.pendingSteers = [];
         record.pendingSteers.push(params.message);
-        pi.events.emit("subagents:steered", { id: record.id, ...(!record.workLaunch && { message: params.message }) });
+        pi.events.emit("subagents:steered", { ...toPublicAgentInfo(record), ...(!record.workLaunch && { message: params.message }) });
         return textResult(`Steering message queued for agent ${record.id}. It will be delivered once the session initializes.`);
       }
 
       try {
         manager.observeWorkPromptDelivery(record);
         await steerAgent(record.session, params.message);
-        pi.events.emit("subagents:steered", { id: record.id, ...(!record.workLaunch && { message: params.message }) });
+        pi.events.emit("subagents:steered", { ...toPublicAgentInfo(record), ...(!record.workLaunch && { message: params.message }) });
         const tokens = formatLifetimeTokens(record);
         const contextPercent = getSessionContextPercent(record.session);
         const stateParts: string[] = [];
@@ -3916,6 +4128,8 @@ Definitions are read-only in /agents.`,
       // 0 = unlimited, same convention as defaultMaxTurns above.
       runDeadlineMs: getDefaultRunDeadlineMs() ?? 0,
       waitCeilingMs: getWaitCeilingMs() ?? 0,
+      // 0 = no limit, the default — see SubagentsSettings.
+      headlessWaitMinutes,
       defaultJoinMode: getDefaultJoinMode(),
       backgroundByDefault: getBackgroundByDefault(),
       schedulingEnabled: isSchedulingEnabled(),
@@ -3926,6 +4140,7 @@ Definitions are read-only in /agents.`,
       fleetView: isFleetViewEnabled(),
       agentMentions: getAgentMentionMode(),
       rememberAgents: getRememberAgents(),
+      cacheRetention: getCacheRetention(),
       widgetMode: getWidgetMode(),
       outputTranscript: getOutputTranscriptDefault(),
       worktreeIsolation: isWorktreeIsolationEnabled(),
@@ -3989,6 +4204,7 @@ Definitions are read-only in /agents.`,
 
   const NUMERIC_IDS = new Set([
     "maxConcurrent", "maxConcurrentForeground", "defaultMaxTurns", "graceTurns", "maxSubagentDepth", "runDeadlineSec", "waitCeilingSec",
+    "headlessWaitMinutes",
   ]);
 
   async function showSettings(ctx: ExtensionCommandContext) {
@@ -4056,6 +4272,13 @@ Definitions are read-only in /agents.`,
           description: "Hard cap on nested delegation — main is 0, its subagents 1 (0/1 = nesting off, Enter to type)",
           currentValue: String(msd),
           values: [String(msd)],
+        },
+        {
+          id: "headlessWaitMinutes",
+          label: "Headless wait (min)",
+          description: "pi -p: minutes to wait for background work before stopping it (0 = no limit, Enter to type)",
+          currentValue: String(headlessWaitMinutes),
+          values: [String(headlessWaitMinutes)],
         },
         {
           id: "joinMode",
@@ -4207,6 +4430,16 @@ Definitions are read-only in /agents.`,
           values: ["on", "off"],
         },
         {
+          id: "cacheRetention",
+          label: "Prompt cache retention",
+          description:
+            "Prompt cache lifetime for subagent model calls: short (5 min on Anthropic), long (1 hour), none, "
+            + "or inherit (pi's default, incl. PI_CACHE_RETENTION). An agent's cache_retention frontmatter overrides it; "
+            + "the main session is unaffected. Applies to agents started after the change",
+          currentValue: getCacheRetention(),
+          values: ["inherit", "short", "long", "none"],
+        },
+        {
           id: "widgetMode",
           label: "Widget",
           description: "Above-editor agent widget: all = every agent; background = hide foreground (they already render inline); off = hide the widget.",
@@ -4272,6 +4505,15 @@ Definitions are read-only in /agents.`,
         if (n >= 1) {
           setGraceTurns(n);
           notifyApplied(ctx, `Grace turns set to ${n}`);
+        }
+      } else if (id === "headlessWaitMinutes") {
+        const n = parseInt(value, 10);
+        // Same bounds the settings loader accepts, so a saved value survives a restart.
+        if (n >= 0 && n <= 24 * 60) {
+          headlessWaitMinutes = n;
+          notifyApplied(ctx, n === 0
+            ? "Headless wait set to no limit"
+            : `Headless wait set to ${n} min`);
         }
       } else if (id === "maxSubagentDepth") {
         const n = parseInt(value, 10);
@@ -4413,6 +4655,9 @@ Definitions are read-only in /agents.`,
         const enabled = value === "on";
         setRememberAgents(enabled);
         notifyApplied(ctx, `Remember agents ${enabled ? "enabled" : "disabled"}`);
+      } else if (id === "cacheRetention") {
+        setCacheRetention(value as CacheRetentionSetting);
+        notifyApplied(ctx, `Prompt cache retention set to ${value}`);
       } else if (id === "widgetMode") {
         setWidgetMode(value as WidgetMode);
         notifyApplied(ctx, `Widget set to ${value}`);

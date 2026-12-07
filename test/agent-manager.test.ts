@@ -542,6 +542,37 @@ describe("AgentManager — nested runtime propagation", () => {
     expect(manager.getRecord(grandchild)?.status).toBe("stopped");
   });
 
+  // What the runner's child drain reads: one parent's own children, split into
+  // settled and still running.
+  it("waitForChild resolves when one of the parent's children settles, and settledChildren lists it", async () => {
+    let finishChild: ((value: any) => void) | undefined;
+    vi.mocked(runAgent)
+      .mockImplementationOnce(() => new Promise(() => {})) // the parent: still running
+      .mockImplementationOnce(() => new Promise(resolve => { finishChild = resolve; }));
+    manager = new AgentManager();
+
+    const parentId = manager.spawn(mockPi, mockCtx, "general-purpose", "parent", { description: "parent", isBackground: true });
+    expect(await manager.waitForChild(parentId)).toBe(false); // nothing to wait for
+    const childId = manager.spawn(mockPi, mockCtx, "scout", "child", {
+      description: "child", isBackground: true, depth: 2, parentAgentId: parentId,
+    });
+    expect(manager.settledChildren(parentId)).toEqual([]);
+    // Startup ending also wakes a waiter (the drain just loops); wait past it.
+    await manager.awaitStartup(childId);
+
+    let woke = false;
+    const waiting = manager.waitForChild(parentId).then(pending => { woke = true; return pending; });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(woke).toBe(false);
+
+    finishChild?.({ responseText: "CHILD_DONE", session: mockSession(), aborted: false, steered: false });
+    expect(await waiting).toBe(true);
+    expect(manager.settledChildren(parentId).map(r => r.id)).toEqual([childId]);
+    expect(manager.getRecord(childId)?.result).toBe("CHILD_DONE");
+    // Another agent's children are not this parent's.
+    expect(manager.settledChildren(childId)).toEqual([]);
+  });
+
   it("aborts children spawned during a resumed turn", async () => {
     // The spawn settle path already ran, so only resume() can stop what the
     // resumed turn launched — otherwise the child runs on, invisible.
@@ -2975,5 +3006,131 @@ describe("AgentManager — the agent file's `isolation` wins over the spawn opti
     await manager.awaitStartup(id);
 
     expect(createWorktree).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("AgentManager — waitForSettled (#443)", () => {
+  let manager: AgentManager;
+  afterEach(() => manager?.dispose());
+
+  /**
+   * The parent ends as soon as it is aborted. The child is inside a tool call
+   * that ignores the abort — a write in progress — and finishes only when the
+   * test opens its gate.
+   */
+  function parentAndStubbornChild() {
+    let openGate!: () => void;
+    const gate = new Promise<void>((resolve) => { openGate = resolve; });
+    const writes: string[] = [];
+    vi.mocked(runAgent).mockImplementation(async (_ctx, _type, prompt, opts: any) => {
+      if (prompt === "child") {
+        await gate;
+        writes.push("OLD");
+        return { responseText: "child done", session: mockSession(), aborted: true, steered: false };
+      }
+      await new Promise<void>((resolve) => opts.signal.addEventListener("abort", () => resolve(), { once: true }));
+      return { responseText: "", session: mockSession(), aborted: true, steered: false };
+    });
+    manager = new AgentManager();
+    const parentId = manager.spawn(mockPi, mockCtx, "general-purpose", "parent", { description: "parent", isBackground: true });
+    const childId = manager.spawn(mockPi, mockCtx, "general-purpose", "child", {
+      description: "child", isBackground: true, parentAgentId: parentId, depth: 2,
+    });
+    return { parentId, childId, writes, openGate };
+  }
+
+  it("does not resolve while an aborted agent's owned child is still in a tool call", async () => {
+    const { parentId, childId, writes, openGate } = parentAndStubbornChild();
+
+    manager.abort(parentId);
+    await manager.getRecord(parentId)!.promise;
+    // The repro: the parent has settled and the child already reads "stopped",
+    // yet its write has not landed.
+    expect(manager.getRecord(childId)!.status).toBe("stopped");
+
+    let settled: boolean | undefined;
+    const waiting = manager.waitForSettled(parentId, 5_000).then((s) => { settled = s; });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(settled).toBeUndefined();
+
+    openGate();
+    await waiting;
+    expect(settled).toBe(true);
+    // Settled means the child's write is behind us: a replacement writing now
+    // cannot be overwritten by it.
+    writes.push("NEW");
+    expect(writes).toEqual(["OLD", "NEW"]);
+  });
+
+  it("also waits for a descendant spawned while the tree unwinds", async () => {
+    let openChild!: () => void;
+    const childGate = new Promise<void>((resolve) => { openChild = resolve; });
+    let openGrandchild!: () => void;
+    const grandchildGate = new Promise<void>((resolve) => { openGrandchild = resolve; });
+    let childId = "";
+    vi.mocked(runAgent).mockImplementation(async (_ctx, _type, prompt, opts: any) => {
+      if (prompt === "child") {
+        await childGate;
+        // Its last act before returning: a background grandchild.
+        manager.spawn(mockPi, mockCtx, "general-purpose", "grandchild", {
+          description: "grandchild", isBackground: true, parentAgentId: childId, depth: 3,
+        });
+      } else if (prompt === "grandchild") {
+        await grandchildGate;
+      } else {
+        await new Promise<void>((resolve) => opts.signal.addEventListener("abort", () => resolve(), { once: true }));
+      }
+      return { responseText: "", session: mockSession(), aborted: true, steered: false };
+    });
+    manager = new AgentManager();
+    const parentId = manager.spawn(mockPi, mockCtx, "general-purpose", "parent", { description: "parent", isBackground: true });
+    childId = manager.spawn(mockPi, mockCtx, "general-purpose", "child", {
+      description: "child", isBackground: true, parentAgentId: parentId, depth: 2,
+    });
+
+    manager.abort(parentId);
+    let settled: boolean | undefined;
+    const waiting = manager.waitForSettled(parentId, 5_000).then((s) => { settled = s; });
+    openChild();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(settled, "the grandchild is still running").toBeUndefined();
+
+    openGrandchild();
+    await waiting;
+    expect(settled).toBe(true);
+  });
+
+  it("reports false at the bound when a descendant never settles", async () => {
+    const { parentId, openGate } = parentAndStubbornChild();
+
+    manager.abort(parentId);
+    expect(await manager.waitForSettled(parentId, 30)).toBe(false);
+    openGate();
+  });
+
+  it("resolves true at once for an agent that has already settled with no descendants", async () => {
+    resolvedRun();
+    manager = new AgentManager();
+    const id = manager.spawn(mockPi, mockCtx, "general-purpose", "solo", { description: "solo", isBackground: true });
+    await manager.getRecord(id)!.promise;
+
+    expect(await manager.waitForSettled(id, 1_000)).toBe(true);
+  });
+
+  // What `get` reads as `settling`: the parent's own run is over and both
+  // records read "stopped", but the child's write is still in flight.
+  it("reports a stopped agent as settling until its owned child's run ends", async () => {
+    const { parentId, childId, openGate } = parentAndStubbornChild();
+
+    manager.abort(parentId);
+    await manager.getRecord(parentId)!.promise;
+    expect(manager.getRecord(parentId)!.status).toBe("stopped");
+    expect(manager.isSettling(parentId)).toBe(true);
+    expect(manager.isSettling(childId)).toBe(true);
+
+    openGate();
+    await manager.getRecord(childId)!.promise;
+    expect(manager.isSettling(parentId)).toBe(false);
+    expect(manager.isSettling(childId)).toBe(false);
   });
 });

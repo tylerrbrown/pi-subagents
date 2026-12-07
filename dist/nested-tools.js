@@ -45,6 +45,30 @@ function formatRecord(record, position) {
         : getStatusNote(record.status, record.stopReason, record.contextAborted === true, record.contextSteered === true);
     return note ? `Nested agent${note}.\n\n${text}` : text;
 }
+/**
+ * `formatRecord` for a result the parent's model is about to read. Marked
+ * consumed once its run has settled, so the runner does not deliver it again
+ * before the parent's run ends. The run, not the status: a child stopped from
+ * the UI says "stopped" at once but gets its final text only when its run
+ * unwinds, and the drain must still deliver that.
+ */
+function readRecord(record, position, context) {
+    if (context.manager.settledChildren(context.parentAgentId).includes(record))
+        record.resultConsumed = true;
+    return formatRecord(record, position);
+}
+/**
+ * The turn a parent gets when background children it started have finished
+ * and it never read their results: one message per batch, each child under
+ * its id and description so the parent can tell them apart.
+ */
+export function formatChildCompletions(records) {
+    const header = records.length === 1
+        ? "A background nested agent you started finished:"
+        : `${records.length} background nested agents you started finished:`;
+    const blocks = records.map(r => `Agent ${r.id} (${r.description}):\n${formatRecord(r, "fetched")}`);
+    return [header, ...blocks].join("\n\n");
+}
 /** Build child-safe orchestration tools scoped to one parent agent instance. */
 export function createNestedSubagentTools(context) {
     // Agents resolve from a registry built for THIS branch's config root (under
@@ -71,9 +95,10 @@ export function createNestedSubagentTools(context) {
         description: "Launch a child-safe nested subagent for bounded delegated work. " +
             "Only use agent types allowed by this parent agent; nesting is depth-limited.\n\n" +
             `Available agent types and the tools they have access to:\n${typeList}\n\n` +
-            // Overrides the main session's inherited Agent guideline ("you will be
-            // notified on completion"), which does not hold for nested children.
-            "A background nested agent does NOT notify you when it finishes: collect each one with get_subagent_result (wait: true) before you end your turn, or it is stopped and its work is lost.",
+            // The runner keeps the parent's run open until its background children
+            // report (`drainChildren` in agent-runner.ts), so the parent must not
+            // hand in an answer that calls them still running.
+            "A background nested agent reports back when it finishes: your run continues with its result before you return, so never report it as still running.",
         parameters: Type.Object({
             prompt: Type.String({ description: `Self-contained task for the nested agent. ${RELATIVE_PATH_GUIDANCE}` }),
             description: Type.String({ description: "Short 3-5 word task description." }),
@@ -82,7 +107,7 @@ export function createNestedSubagentTools(context) {
             thinking: Type.Optional(Type.String({ description: "Optional thinking level." })),
             max_turns: Type.Optional(Type.Number({ minimum: 1 })),
             run_in_background: Type.Optional(Type.Boolean({
-                description: "Defaults to false for nested spawns — the call blocks and returns the child's result inline. Set true only for work you will collect later with get_subagent_result; a detached child is stopped when you finish.",
+                description: "Defaults to false for nested spawns — the call blocks and returns the child's result inline. Set true to run it alongside your own work; you receive its result before your run ends.",
             })),
             resume: Type.Optional(Type.String({ description: "Resume a nested agent owned by this parent." })),
             isolated: Type.Optional(Type.Boolean()),
@@ -104,7 +129,7 @@ export function createNestedSubagentTools(context) {
                     ? await context.manager.resume(params.resume, params.prompt, signal, { work, cwd: params.cwd, toolCallId })
                     : await context.manager.resume(params.resume, params.prompt, signal);
                 return resumed
-                    ? textResult(formatRecord(resumed, "inline"), resumed.status === "error")
+                    ? textResult(readRecord(resumed, "inline", context), resumed.status === "error")
                     : textResult(`Failed to resume nested agent "${params.resume}".`, true);
             }
             if (context.depth >= context.maxSubagentDepth) {
@@ -289,7 +314,7 @@ export function createNestedSubagentTools(context) {
                 if (record.promise)
                     await abortable(record.promise, signal);
             }
-            return textResult(formatRecord(record, "fetched"), record.status === "error");
+            return textResult(readRecord(record, "fetched", context), record.status === "error");
         },
     });
     const steerTool = defineTool({

@@ -683,7 +683,7 @@ export class ConversationViewer implements Component, Focusable {
   }
 
   /** Render `text` as Markdown, reusing this message's component instance. */
-  private markdownLines(msg: AgentSession["messages"][number], text: string, width: number, dim: boolean): string[] {
+  private markdownLines(msg: AgentSession["messages"][number], text: string, width: number, dim: boolean): readonly string[] {
     if (hasUnsafeMarkdownNesting(text)) return this.rawLines(text, width, dim);
     let entry = this.markdownCache.get(msg);
     if (!entry) {

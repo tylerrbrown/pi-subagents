@@ -12,12 +12,14 @@ const VALID_TOOL_DESCRIPTION_MODES = new Set(["full", "compact", "custom"]);
 const VALID_WIDGET_MODES = new Set(["all", "background", "off"]);
 const VALID_VIEWER_MARKDOWN_MODES = new Set(["off", "assistant", "all"]);
 const VALID_AGENT_MENTION_MODES = new Set(["model", "direct", "off"]);
+const VALID_CACHE_RETENTIONS = new Set(["inherit", "none", "short", "long"]);
 // Sanity ceilings — prevent hand-edited configs from asking for values that
 // make no operational sense (e.g. 1e6 concurrent subagents). Permissive enough
 // that any realistic power-user setting passes through.
 const MAX_CONCURRENT_CEILING = 1024;
 const MAX_TURNS_CEILING = 10_000;
 const GRACE_TURNS_CEILING = 1_000;
+const HEADLESS_WAIT_MINUTES_CEILING = 24 * 60;
 const SUBAGENT_DEPTH_CEILING = 16;
 /** 24h. Past this a "deadline" is indistinguishable from none, and reads as a typo. */
 const DEADLINE_MS_CEILING = 24 * 60 * 60_000;
@@ -86,6 +88,11 @@ function sanitize(raw) {
         r.waitCeilingMs <= DEADLINE_MS_CEILING) {
         out.waitCeilingMs = r.waitCeilingMs;
     }
+    if (Number.isInteger(r.headlessWaitMinutes) &&
+        r.headlessWaitMinutes >= 0 &&
+        r.headlessWaitMinutes <= HEADLESS_WAIT_MINUTES_CEILING) {
+        out.headlessWaitMinutes = r.headlessWaitMinutes;
+    }
     if (Number.isInteger(r.maxSubagentDepth) &&
         r.maxSubagentDepth >= 0 &&
         r.maxSubagentDepth <= SUBAGENT_DEPTH_CEILING) {
@@ -125,6 +132,9 @@ function sanitize(raw) {
     }
     if (typeof r.rememberAgents === "boolean") {
         out.rememberAgents = r.rememberAgents;
+    }
+    if (typeof r.cacheRetention === "string" && VALID_CACHE_RETENTIONS.has(r.cacheRetention)) {
+        out.cacheRetention = r.cacheRetention;
     }
     if (typeof r.widgetMode === "string" && VALID_WIDGET_MODES.has(r.widgetMode)) {
         out.widgetMode = r.widgetMode;
@@ -243,6 +253,8 @@ export function applySettings(s, appliers) {
         appliers.setRunDeadlineMs(s.runDeadlineMs);
     if (typeof s.waitCeilingMs === "number")
         appliers.setWaitCeilingMs(s.waitCeilingMs);
+    if (typeof s.headlessWaitMinutes === "number")
+        appliers.setHeadlessWaitMinutes(s.headlessWaitMinutes);
     if (typeof s.maxSubagentDepth === "number")
         appliers.setMaxSubagentDepth(s.maxSubagentDepth);
     if (typeof s.fallbackSubagent === "string")
@@ -267,6 +279,8 @@ export function applySettings(s, appliers) {
         appliers.setAgentMentions(s.agentMentions);
     if (typeof s.rememberAgents === "boolean")
         appliers.setRememberAgents(s.rememberAgents);
+    if (s.cacheRetention)
+        appliers.setCacheRetention(s.cacheRetention);
     if (s.widgetMode)
         appliers.setWidgetMode(s.widgetMode);
     if (typeof s.outputTranscript === "boolean")

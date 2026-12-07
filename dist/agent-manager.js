@@ -551,6 +551,12 @@ export class AgentManager {
      */
     startups = new Map();
     /**
+     * Every `record.promise` that has not settled yet. A settled promise stays on
+     * its record, so this is what tells `isSettling` and `waitForSettled` a run is
+     * over.
+     */
+    unsettled = new Set();
+    /**
      * Evicted agents that can still be reached by name, keyed by handle. Outlives
      * the 10-minute record cleanup — that timer exists to bound memory, not to
      * expire a conversation the user might still want — and is cleared alongside
@@ -768,6 +774,7 @@ export class AgentManager {
             lastProgressAt: startedAt,
             abortController,
             lifetimeUsage: { input: 0, output: 0, cacheWrite: 0, cost: 0 },
+            ownUsage: { input: 0, output: 0, cacheWrite: 0, cost: 0 },
             compactionCount: 0,
             contextGuard: options.contextGuardState ?? { warnPercent: contextThresholds.warn, stopPercent: contextThresholds.stop, warned: false, peakPercent: null, stopped: false },
             // Raw tri-state (not coerced to a boolean): true = background, false =
@@ -1098,6 +1105,8 @@ export class AgentManager {
                 onAssistantUsage: (usage) => {
                     record.lastProgressAt = Date.now();
                     addUsage(record.lifetimeUsage, usage);
+                    if (record.ownUsage)
+                        addUsage(record.ownUsage, usage);
                     this.onUsage?.(record, usage);
                     options.onAssistantUsage?.(usage);
                 },
@@ -1273,7 +1282,8 @@ export class AgentManager {
                 this.settleRun(record, false);
                 return "";
             });
-            record.promise = promise.finally(() => this.pendingWorkStarts.delete(record));
+            // Tracked so `isSettling` / `waitForSettled` (stop settles, #443) can see the run.
+            this.trackRun(record, promise.finally(() => this.pendingWorkStarts.delete(record)));
             // Notify caller that spawn is complete (record is in the map, promise is set).
             // Called synchronously — onSessionCreated fires asynchronously inside runAgent.
             // Used by spawnAndWait to let the caller set up output files before streaming starts.
@@ -1337,16 +1347,53 @@ export class AgentManager {
             this.drainQueue();
     }
     /**
-     * Stop the nested children a settled parent owns. Nested records are hidden
-     * from the UI and only their owner can consume them, so a child outliving its
-     * parent would burn tokens unseen with no way to reach it. Grandchildren are
-     * covered transitively — each abort lands in that child's own settle path.
+     * Stop the nested children a settled parent owns. Only their owner can read
+     * their results, so a child outliving its parent would burn tokens with no
+     * way to reach it. A parent that finishes normally has already waited for its
+     * children (the runner drains them), so this catches the paths that cut the
+     * drain short: a stop, an error, the turn limit. Grandchildren are covered
+     * transitively — each abort lands in that child's own settle path.
      */
     abortOwnedChildren(parentId) {
         for (const [id, record] of this.agents) {
             if (record.parentAgentId === parentId)
                 this.abort(id, "parent");
         }
+    }
+    /**
+     * What a child's run is still waiting on: its worktree startup, or the run
+     * itself. Nested children hold no pool slot, so they never queue. A stopped
+     * child stays pending until its run ends, so its result is final when it is
+     * read. Empty once it has settled.
+     */
+    pendingRun(record) {
+        const pending = [];
+        const startup = this.startups.get(record.id);
+        if (startup)
+            pending.push(startup);
+        // A foreground resume's promise is not tracked in `unsettled`; its status is.
+        if (record.promise && (record.status === "running" || this.unsettled.has(record.promise))) {
+            pending.push(record.promise);
+        }
+        return pending;
+    }
+    /** The nested children `parentId` owns whose runs have settled. */
+    settledChildren(parentId) {
+        return [...this.agents.values()].filter(r => r.parentAgentId === parentId && this.pendingRun(r).length === 0);
+    }
+    /**
+     * Wait until one of `parentId`'s still-running children settles, or finishes
+     * starting up. False at once when none is pending, so a caller can loop on it
+     * until its children are all done.
+     */
+    async waitForChild(parentId) {
+        const pending = [...this.agents.values()]
+            .filter(r => r.parentAgentId === parentId)
+            .flatMap(r => this.pendingRun(r));
+        if (pending.length === 0)
+            return false;
+        await Promise.race(pending.map(p => p.then(() => { }, () => { })));
+        return true;
     }
     /**
      * Start queued agents up to each pool's concurrency limit.
@@ -1626,6 +1673,8 @@ export class AgentManager {
             resumeStarted = true;
             const { text, failure, timedOut, contextAborted, contextSteered } = await resumeAgent(record.session, prompt, {
                 ...this.workObservationCallbacks(record),
+                // The resumed turn waits for the background children it starts (#476).
+                children: { manager: this, parentAgentId: id },
                 contextWarnPercent: options?.contextWarnPercent,
                 contextStopPercent: options?.contextStopPercent,
                 contextGuardState: record.contextGuard,
@@ -1647,6 +1696,8 @@ export class AgentManager {
                 onAssistantUsage: (usage) => {
                     record.lastProgressAt = Date.now();
                     addUsage(record.lifetimeUsage, usage);
+                    if (record.ownUsage)
+                        addUsage(record.ownUsage, usage);
                     this.onUsage?.(record, usage);
                     options?.onAssistantUsage?.(usage);
                 },
@@ -1784,7 +1835,7 @@ export class AgentManager {
                 catch { /* ignore */ }
                 record.outputCleanup = undefined;
             }
-            // Children spawned during the resumed turn must not outlive it.
+            // Children of a resumed turn cut short must not outlive it.
             this.abortOwnedChildren(id);
             this.releasePoolSlot(record);
             try {
@@ -1801,6 +1852,7 @@ export class AgentManager {
             resumeStarted = true;
             return resumeAgent(session, prompt, {
                 ...this.workObservationCallbacks(record),
+                children: { manager: this, parentAgentId: id },
                 contextWarnPercent: options.contextWarnPercent,
                 contextStopPercent: options.contextStopPercent,
                 contextGuardState: record.contextGuard,
@@ -1822,6 +1874,8 @@ export class AgentManager {
                 onAssistantUsage: (usage) => {
                     record.lastProgressAt = Date.now();
                     addUsage(record.lifetimeUsage, usage);
+                    if (record.ownUsage)
+                        addUsage(record.ownUsage, usage);
                     this.onUsage?.(record, usage);
                     options.onAssistantUsage?.(usage);
                 },
@@ -1910,7 +1964,7 @@ export class AgentManager {
             if (workRun && this.ownsWorkRun(record, workRun))
                 this.workRuns.delete(record);
         });
-        record.promise = promise;
+        this.trackRun(record, promise);
     }
     /**
      * Send a steering message to an agent from the UI (mirrors the steer_subagent
@@ -2158,6 +2212,11 @@ export class AgentManager {
             const cutoff = record.resultConsumed ? consumedCutoff : unconsumedCutoff;
             if ((record.completedAt ?? 0) >= cutoff)
                 continue;
+            // A nested child runs in memory, so eviction is final, and its parent is
+            // its only reader: keep it while the parent stays. The map is in spawn
+            // order, so the sweep that evicts the parent reaches its children after.
+            if (record.parentAgentId !== undefined && this.agents.has(record.parentAgentId))
+                continue;
             this.removeRecord(id, record);
         }
     }
@@ -2226,6 +2285,69 @@ export class AgentManager {
             }
         }
         return count;
+    }
+    /**
+     * Resolve once `id`'s run and the runs of every agent it owns, directly or
+     * transitively, have settled — true then, or false if `timeoutMs` passes
+     * first. Unlike `waitForAll`, it reads promises, not status: `abort()` marks
+     * a record "stopped" at once, while a tool call that ignores the signal can
+     * still be running, and only the promise says when it is not (#443).
+     *
+     * Loops until a pass finds nothing unsettled: a descendant can be spawned,
+     * and a record resumed with a new promise, while the tree unwinds.
+     */
+    async waitForSettled(id, timeoutMs) {
+        let timer;
+        const expired = new Promise((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); });
+        const settled = (async () => {
+            for (let pending = this.unsettledInTree(id); pending.length > 0; pending = this.unsettledInTree(id)) {
+                await Promise.allSettled(pending);
+            }
+            return true;
+        })();
+        try {
+            return await Promise.race([settled, expired]);
+        }
+        finally {
+            clearTimeout(timer);
+        }
+    }
+    /**
+     * Whether anything in `id`'s tree — the agent itself or an agent it owns,
+     * transitively — is still starting up or running, whatever its status says.
+     * A stopped agent reads true until the tool call that ignored the abort ends.
+     */
+    isSettling(id) {
+        return this.unsettledInTree(id).length > 0;
+    }
+    /** The startups and runs in `id`'s tree that have not settled yet. */
+    unsettledInTree(id) {
+        const pending = [];
+        for (const record of this.agents.values()) {
+            if (!this.isInTree(record, id))
+                continue;
+            const startup = this.startups.get(record.id);
+            if (startup)
+                pending.push(startup);
+            if (record.promise && this.unsettled.has(record.promise))
+                pending.push(record.promise);
+        }
+        return pending;
+    }
+    /** Set `record.promise`, and track it in `unsettled` until it settles. */
+    trackRun(record, promise) {
+        record.promise = promise;
+        this.unsettled.add(promise);
+        const done = () => { this.unsettled.delete(promise); };
+        promise.then(done, done);
+    }
+    /** Whether `record` is `rootId` itself or one of the agents it owns. */
+    isInTree(record, rootId) {
+        for (let r = record; r; r = r.parentAgentId ? this.agents.get(r.parentAgentId) : undefined) {
+            if (r.id === rootId)
+                return true;
+        }
+        return false;
     }
     /** Wait for all running and queued agents to complete (including queued ones). */
     async waitForAll() {

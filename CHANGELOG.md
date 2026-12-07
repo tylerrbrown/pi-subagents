@@ -7,7 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-The maintained fork incorporates selected changes through upstream v0.26.1. These include nested agent descriptions, prompt inheritance, structured output guidance, scheduler failure reporting and conversation viewer controls. The fork keeps its existing resume behavior, project settings scope, agent permissions, bounded transcript rendering and workflow controls. Helper session titles use the configured role and session ID. Children retain appended parent policy. Imported session records cannot use the new upstream evicted-file resume path.
+The maintained fork incorporates selected changes through upstream v0.26.3 and master at 3ebbb5f. Through v0.26.1 these include nested agent descriptions, prompt inheritance, structured output guidance, scheduler failure reporting and conversation viewer controls. The fork keeps its existing resume behavior, project settings scope, agent permissions, bounded transcript rendering and workflow controls. Helper session titles use the configured role and session ID. Children retain appended parent policy. Imported session records cannot use the new upstream evicted-file resume path.
+
+From v0.26.2 onward the fork takes these upstream changes. Lifecycle events cover nested and workflow agents, `subagents:rpc:get` and `list` return agent snapshots, `subagents:rpc:stop` waits for the stopped tree to settle, and `SubagentWorkflow` runs report on the bus (`workflow_started`, `workflow_settled`, `workflow_get`, `workflow_list`). Work-launched agents still publish only their launch identity, never their description, result or spend. Prompt cache retention can be set per agent (`cache_retention:`) or with `cacheRetention`. Headless `pi -p` stays open until background agents and workflows report, capped by `headlessWaitMinutes`. A subagent waits for its background nested agents, and a finished nested agent is kept while its parent's record lives. Workflow runs reload agent files when they start, and the viewer accepts pi-tui 1.6's readonly `render()` rows. The `/agents` Settings page still writes project settings only; it gains the headless wait and cache retention rows. The fork still leaves out the `subagents:rpc:steer` channel, the `subagents:usage` and `subagents:disposed` events, and the workflow phase label and failure list.
 
 ### Added
 - **Unpinned helpers follow the subscription quota that resets soonest.** When a spawn sets neither `model` nor an agent-file model and is not resuming, pi-subagents reads `ops/state/sentinel-probe-llm-subscription-usage/usage.json` and picks a signed-in subscription model whose quota is under 95% and resets first. Effort follows the parent level only when the SDK says that model supports it, including `off`; `xhigh` and `max` count only when the model maps them. The allowlist is the parent project's, not the destination directory. Explicit pins, agent-file pins, and resumes are unchanged. A stale snapshot may keep a subscription parent. A paid, exhausted, or out-of-scope parent fails the spawn instead of being launched. A nonempty allowlist that matches no available model stays closed for both the quota pick and the parent fallback.
@@ -39,6 +41,8 @@ The maintained fork incorporates selected changes through upstream v0.26.1. Thes
 > - **A completion pending when you press Esc now starts a turn once the interrupted turn stops.**
 > - **`group` no longer groups a lone spawn, or spawns from different parent turns.**
 
+> **⭐ New — pi packages can ship subagents and workflow scripts** ([#109](https://github.com/tintinweb/pi-subagents/issues/109)). Declare them in a package, and `pi install` replaces copying `.md` files into `.pi/agents/`.
+
 ### Added
 - **A pi package can ship subagents and workflow scripts** ([#109](https://github.com/tintinweb/pi-subagents/issues/109), [#262](https://github.com/tintinweb/pi-subagents/pull/262) — thanks [@iamfj](https://github.com/iamfj), [@RicardoMonteiroSimoes](https://github.com/RicardoMonteiroSimoes) and [@Brambovich](https://github.com/Brambovich)). Distributing an agent used to mean telling users to copy `.md` files into `.pi/agents/`. A package now declares them instead, and `pi install` is the whole setup:
   ```json
@@ -59,6 +63,10 @@ The maintained fork incorporates selected changes through upstream v0.26.1. Thes
 > - **An agent file's `isolated:` and `isolation:` now override the RPC caller.** A caller's `isolated: false` or `isolation: "worktree"` no longer wins over the file.
 > - **Every subagent with `extensions: true` starts its own `mcp.json` servers.** To keep the old behavior, add `exclude_extensions: builtin:mcp` to the agent, put `-builtin:mcp` in pi's `extensions` setting, or start pi with `--no-mcp`.
 > - **Subagents in an untrusted project no longer load its `.pi` extensions or settings.**
+
+> **⭐ New — fullscreen conversation observer** ([#357](https://github.com/tintinweb/pi-subagents/pull/357)). In pi's fullscreen mode, an opened agent fills the terminal, with mouse scrolling and clickable controls.
+
+> **⭐ New — `ctrl+b` sends a running foreground agent to the background** ([#261](https://github.com/tintinweb/pi-subagents/pull/261)). The run continues and reports back like any background agent.
 
 ### Added
 - **Fullscreen conversation observer** ([#357](https://github.com/tintinweb/pi-subagents/pull/357) — thanks [@sadiksaifi](https://github.com/sadiksaifi)). In pi's fullscreen mode, the default, an agent opened from FleetView, `/agents` or the workflow inspector now fills the terminal with mouse-wheel scrolling, a draggable scrollbar that follows pi's `fullscreenScrollbar` setting, clickable footer controls, and a `Ctrl+End` jump-to-latest marker that counts new messages. Regular mode keeps the floating viewer.

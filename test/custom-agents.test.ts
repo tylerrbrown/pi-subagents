@@ -153,6 +153,22 @@ Scalar.`);
     }
   });
 
+  it("parses cache_retention: none, short and long; drops inherit and anything else", () => {
+    for (const v of ["none", "short", "long"]) {
+      writeAgent(`cache-${v}`, `---\ncache_retention: ${v}\n---\n\nPrompt.`);
+    }
+    writeAgent("cache-inherit", "---\ncache_retention: inherit\n---\n\nPrompt.");
+    writeAgent("cache-bogus", "---\ncache_retention: 1h\n---\n\nPrompt.");
+
+    const result = loadCustomAgents(tmpDir);
+
+    expect(result.get("cache-none")!.cacheRetention).toBe("none");
+    expect(result.get("cache-short")!.cacheRetention).toBe("short");
+    expect(result.get("cache-long")!.cacheRetention).toBe("long");
+    expect(result.get("cache-inherit")!.cacheRetention).toBeUndefined();
+    expect(result.get("cache-bogus")!.cacheRetention).toBeUndefined();
+  });
+
   it("uses sensible defaults when frontmatter is empty", () => {
     writeAgent("minimal", `---
 ---

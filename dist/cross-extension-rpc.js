@@ -1,8 +1,9 @@
 /**
  * Cross-extension RPC handlers for the subagents extension.
  *
- * Exposes ping, spawn, stop, and consume RPCs over the pi.events event bus,
- * using per-request scoped reply channels.
+ * Exposes ping, spawn, stop, consume, get, list, workflow_get, and
+ * workflow_list RPCs over the pi.events event bus, using per-request scoped
+ * reply channels. This fork keeps `steer` out of the RPC surface.
  *
  * Reply envelope follows pi-mono convention:
  *   success → { success: true, data?: T }
@@ -15,9 +16,39 @@
 import { isTopLevelAgent } from "./agent-manager.js";
 import { resolveModel } from "./model-resolver.js";
 import { checkModelScope } from "./model-scope.js";
+import { toPublicAgentInfo } from "./subagent-info.js";
 import { validateWorkSkipped } from "./work-lifecycle.js";
 /** RPC protocol version — bumped when the envelope or method contracts change. */
 export const PROTOCOL_VERSION = 2;
+/**
+ * How long `subagents:rpc:stop` waits for the stopped agent and the agents it
+ * owns to settle before replying `{ settled: false }`. Below the 10 s pi-tasks
+ * gives the stop reply, so a slow settle never reads to it as a failed stop.
+ */
+export const STOP_SETTLE_TIMEOUT_MS = 5_000;
+/** The largest `settleTimeoutMs` a `subagents:rpc:stop` caller can ask for. */
+export const STOP_SETTLE_TIMEOUT_MAX_MS = 60_000;
+/**
+ * What this build supports, on the `ping` reply. The envelope and spawn
+ * contract are still `PROTOCOL_VERSION` 2; these name the additions a caller
+ * may need to detect. A missing `features` array means a build older than all
+ * of them. Append only: a consumer checks `features.includes(...)`.
+ */
+export const FEATURES = [
+    "consume",
+    "get",
+    "list",
+    "owned-lifecycle",
+    "stop-settles",
+    "settling",
+    "notification-pending",
+    "workflow-events",
+    "workflow-get",
+    "workflow-list",
+    "workflow-result",
+    "workflow-args",
+    "workflow-logs",
+];
 /**
  * Wire a single RPC handler: listen on `channel`, run `fn(params)`,
  * emit the reply envelope on `channel:reply:${requestId}`.
@@ -40,13 +71,14 @@ function handleRpc(events, channel, fn) {
     });
 }
 /**
- * Register ping, spawn, stop, and consume RPC handlers on the event bus.
+ * Register ping, spawn, stop, consume, get, list, workflow_get, and
+ * workflow_list RPC handlers on the event bus.
  * Returns unsub functions for cleanup.
  */
 export function registerRpcHandlers(deps) {
-    const { events, pi, getCtx, manager } = deps;
+    const { events, pi, getCtx, manager, workflows } = deps;
     const unsubPing = handleRpc(events, "subagents:rpc:ping", () => {
-        return { version: PROTOCOL_VERSION };
+        return { version: PROTOCOL_VERSION, features: [...FEATURES] };
     });
     const unsubSpawn = handleRpc(events, "subagents:rpc:spawn", async ({ requestId, type, prompt, options }) => {
         const ctx = getCtx();
@@ -113,24 +145,36 @@ export function registerRpcHandlers(deps) {
         }
         return { id };
     });
-    const unsubStop = handleRpc(events, "subagents:rpc:stop", ({ agentId }) => {
+    // Only the session's own agents are this RPC's to stop. A nested child or a
+    // workflow's agent is owned by something that is *waiting on it*, and
+    // aborting it out from under that owner turns another extension's stop into
+    // a failed step here. A live boundary: the lifecycle events and `list` hand
+    // out every agent's id, owned ones included, so a caller can name one it
+    // does not own. Same refuse-what-we-should-not-touch stance as `consume`.
+    const assertOwned = (agentId) => {
         const record = manager.getRecord(agentId);
         if (!record)
             throw new Error("Agent not found");
-        // Only the session's own agents are this RPC's to stop. A nested child or
-        // a workflow's agent is owned by something that is *waiting on it*, and
-        // aborting it out from under that owner turns another extension's stop
-        // into a failed step here. Defence in depth rather than a live hole: no
-        // RPC hands out agent ids, so a caller has no ordinary way to name one it
-        // does not own — but the guard is cheap and the id may leak some other
-        // way. Same refuse-what-we-should-not-touch stance as `consume` below.
         if (!isTopLevelAgent(record))
             throw new Error("Agent is owned by another agent or workflow");
-        // Not "not found" — the lookup above already proved it exists. `abort`
-        // returns false only for a record that is neither running nor queued,
-        // which is an agent that has already finished.
-        if (!manager.abort(agentId))
+    };
+    const unsubStop = handleRpc(events, "subagents:rpc:stop", async ({ agentId, settleTimeoutMs }) => {
+        if (settleTimeoutMs !== undefined && (typeof settleTimeoutMs !== "number" || !Number.isFinite(settleTimeoutMs))) {
+            throw new Error("settleTimeoutMs must be a number of milliseconds");
+        }
+        const timeoutMs = Math.min(Math.max(settleTimeoutMs ?? STOP_SETTLE_TIMEOUT_MS, 0), STOP_SETTLE_TIMEOUT_MAX_MS);
+        assertOwned(agentId);
+        // `abort` returns false for a record that is neither running nor queued.
+        // If its tree is still settling, this is a repeat stop after
+        // `settled: false`, and it waits again. Otherwise the agent has finished:
+        // not "not found", since the lookup above proved it exists.
+        if (!manager.abort(agentId) && !manager.isSettling(agentId))
             throw new Error("Agent is not running");
+        // Stop means stopped: the reply waits until no tool call of this agent
+        // or of any agent it owns can still land (#443). A caller that does not
+        // care need not await it. `settled: false` says the bound passed first
+        // and something may still be running; `get` then shows `settling`.
+        return { settled: await manager.waitForSettled(agentId, timeoutMs) };
     });
     // A caller that has already shown the model an agent's result — pi-tasks'
     // TaskOutput is the one in practice — says so here, so the completion
@@ -141,5 +185,57 @@ export function registerRpcHandlers(deps) {
         if (!manager.consumeResult(agentId))
             throw new Error("Agent not found or still running");
     });
-    return { unsubPing, unsubSpawn, unsubStop, unsubConsume };
+    // Snapshots, for a listener that joined after the lifecycle events it needed
+    // had already fired — bound late, or reloaded mid-run. Reads only, so owned
+    // agents are included: they carry `parentAgentId` / `workflowId` exactly as
+    // on the events, and the caller filters. `assertOwned` guards only the
+    // mutations. Detected through `FEATURES` on ping. A Work-launched agent
+    // reads as its launch identity only (`toPublicAgentInfo`), as on the events.
+    //
+    // Snapshots also say what the events cannot: `notificationPending`, set while
+    // a settled agent's completion is still on its way to the parent. An
+    // orchestrator that waits for "nothing active" must wait for it too, or the
+    // notification starts a parent turn right after it concluded none would
+    // (#103). Not on the events: `completed` fires before the notification is
+    // queued, so there it would always read false.
+    //
+    // `settling` is the other half: set while a terminal agent's tree still has
+    // a run in flight — a stopped agent whose tool call ignored the abort, or a
+    // child still unwinding (#443). Not on the events either: the terminal
+    // event fires from inside the settle path.
+    const snapshot = (record, now) => {
+        const terminal = record.status !== "running" && record.status !== "queued";
+        return {
+            ...toPublicAgentInfo(record, now),
+            ...(terminal && manager.isSettling(record.id) ? { settling: true } : {}),
+            ...(manager.isNotificationPending(record.id) ? { notificationPending: true } : {}),
+        };
+    };
+    const unsubGet = handleRpc(events, "subagents:rpc:get", ({ agentId }) => {
+        const record = manager.getRecord(agentId);
+        if (!record)
+            throw new Error("Agent not found");
+        return { agent: snapshot(record) };
+    });
+    const unsubList = handleRpc(events, "subagents:rpc:list", () => {
+        const now = Date.now();
+        return { agents: manager.listAgents().map(record => snapshot(record, now)) };
+    });
+    // Workflow-run snapshots, for a consumer that missed `workflow_started` or
+    // wants the live per-agent detail — pulled rather than pushed, at whatever
+    // cadence the consumer wants. A run is top-level, so no ownership guard.
+    // `get` carries the per-agent `agents` snapshot; `list` is summaries only.
+    const unsubWorkflowGet = handleRpc(events, "subagents:rpc:workflow_get", ({ workflowId }) => {
+        const workflow = workflows.get(workflowId);
+        if (!workflow)
+            throw new Error("Workflow not found");
+        return { workflow };
+    });
+    const unsubWorkflowList = handleRpc(events, "subagents:rpc:workflow_list", () => {
+        return { workflows: workflows.list() };
+    });
+    return {
+        unsubPing, unsubSpawn, unsubStop, unsubConsume, unsubGet, unsubList,
+        unsubWorkflowGet, unsubWorkflowList,
+    };
 }

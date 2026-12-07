@@ -21,7 +21,9 @@ import {
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
+import { abortable } from "./abortable.js";
 import { BUILTIN_TOOL_NAMES, getAgentConfig, getConfig, getMemoryToolNames, getReadOnlyMemoryToolNames, getToolNamesForType } from "./agent-types.js";
+import { getCacheRetention, installCacheRetention } from "./cache-retention.js";
 import { runInChildSessionContext } from "./child-context.js";
 import { buildParentContext, extractText } from "./context.js";
 import { ContextGuard, type ContextGuardState, type ContextThresholds, getContextGuardDefaults, resolveContextThresholds, setContextGuardDefaults } from "./context-guard.js";
@@ -30,7 +32,7 @@ import { DEFAULT_AGENTS } from "./default-agents.js";
 import { detectEnv } from "./env.js";
 import { chooseUnpinnedHelper, UNPINNED_HELPER_REFUSAL } from "./helper-model-policy.js";
 import { buildMemoryBlock, buildReadOnlyMemoryBlock } from "./memory.js";
-import { createNestedSubagentTools, getMaxSubagentDepth, type NestedAgentManager } from "./nested-tools.js";
+import { createNestedSubagentTools, formatChildCompletions, getMaxSubagentDepth, type NestedAgentManager } from "./nested-tools.js";
 import { projectReadScopes } from "./project-scope.js";
 import { buildAgentPrompt, inheritableParentPrompt, type PromptExtras } from "./prompts.js";
 import { preloadSkills } from "./skill-loader.js";
@@ -789,6 +791,86 @@ function finalTurnError(session: AgentSession, startIndex = 0): string | undefin
   return undefined;
 }
 
+/** The agent whose own nested children a run drains, and the manager that holds them. */
+export interface ChildDrain {
+  manager: NestedAgentManager;
+  parentAgentId: string;
+}
+
+/**
+ * The run's own bounds, as the drain sees them. The fork enforces the turn
+ * limit, wall-clock deadline and context guard inline in `runAgent` /
+ * `resumeAgent`, so the drain asks the run instead of observing it itself.
+ */
+interface DrainControl {
+  /** True once the run must not take another turn: turn limit, deadline or context stop. */
+  stopped(): boolean;
+  /** One further turn, under the run's deadline race and prompt-delivery observation. */
+  prompt(text: string, options?: { expandPromptTemplates?: boolean }): Promise<void>;
+  /** Resolves when the run's wall-clock deadline passes. */
+  expired: Promise<unknown>;
+}
+
+/**
+ * Keep an agent's run open while background children it started are still
+ * running, and hand it each batch of their results as a further turn — the
+ * main session's headless drain, one level down. Without it the run ends
+ * first, the manager stops the children, and their work is lost while the
+ * agent's answer calls them "running".
+ *
+ * Results the agent already read (`get_subagent_result`, an inline resume)
+ * are marked consumed and not sent again; neither are children started before
+ * `since` — a resume's earlier, cut-short run owned those, and the agent can
+ * still fetch them by id. Ends when nothing is pending, the run is stopped
+ * (signal, turn limit, deadline, context guard), or its last turn failed; the
+ * manager's `abortOwnedChildren` then stops whatever is left, as before.
+ */
+async function drainChildren(
+  session: AgentSession,
+  drain: ChildDrain | undefined,
+  control: DrainControl,
+  signal: AbortSignal | undefined,
+  startIndex: number,
+  since: number,
+): Promise<void> {
+  if (!drain) return;
+  while (!control.stopped() && signal?.aborted !== true && finalTurnError(session, startIndex) === undefined) {
+    const unread = drain.manager.settledChildren(drain.parentAgentId)
+      .filter(r => !r.resultConsumed && r.startedAt >= since);
+    if (unread.length > 0) {
+      for (const r of unread) r.resultConsumed = true;
+      await control.prompt(formatChildCompletions(unread));
+      continue;
+    }
+    // No prompt is active while it waits, so pi only queues a steer (the
+    // record still says "running", so steering is accepted). Run it as the next
+    // turn rather than leave it until a child finishes. Already expanded when
+    // it was queued, hence no second expansion.
+    if (session.getSteeringMessages().length > 0) {
+      await control.prompt(session.clearQueue().steering.join("\n\n"), { expandPromptTemplates: false });
+      continue;
+    }
+    let unsubscribe = () => {};
+    const steered = new Promise<void>(resolve => {
+      unsubscribe = session.subscribe(event => {
+        if (event.type === "queue_update" && event.steering.length > 0) resolve();
+      });
+    });
+    try {
+      const childPending = drain.manager.waitForChild(drain.parentAgentId);
+      const woke = await abortable(
+        Promise.race([childPending, steered.then(() => true), control.expired.then(() => false)]),
+        signal,
+      );
+      if (!woke) return;
+    } catch {
+      return; // stopped while waiting: the settle path stops the children
+    } finally {
+      unsubscribe();
+    }
+  }
+}
+
 /**
  * Wire an AbortSignal to abort a session.
  * Returns a cleanup function to remove the listener.
@@ -1297,6 +1379,8 @@ export async function runAgent(
   }
 
   const { session } = await runInChildSessionContext(() => createAgentSession(sessionOpts));
+  // Before bindExtensions, so session_start handlers already see the wrapper.
+  installCacheRetention(session, agentConfig?.cacheRetention ?? getCacheRetention());
 
   // Named before extensions bind so the parent auto-namer keeps this name.
   const role = agentConfig?.name ?? type;
@@ -1474,24 +1558,38 @@ export async function runAgent(
   let timedOut = false;
   let structuredRetried = false;
   try {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (options.signal?.aborted === true || aborted || deadline.timedOut() || checkContext()) break;
-      if (attempt === 1) {
-        if (structuredCapture === undefined || structuredCapture.json !== undefined) break;
-        structuredRetried = true;
-      }
+    // One prompt under the deadline race; sets `timedOut` when the wall clock wins.
+    const promptBounded = async (text: string, promptOptions?: { expandPromptTemplates?: boolean }): Promise<void> => {
       options.onPromptDelivered?.();
-      const nextPrompt = attempt === 0 ? effectivePrompt : structuredRetryPrompt(structuredCapture!);
-      const promptRun = session.prompt(nextPrompt).then(() => false);
+      const promptRun = (promptOptions ? session.prompt(text, promptOptions) : session.prompt(text)).then(() => false);
       try {
         timedOut = await Promise.race([promptRun, deadline.expired.then(() => true)]);
       } catch (error) {
         if (!deadline.timedOut()) throw error;
         timedOut = true;
       }
-      if (timedOut) {
-        void promptRun.catch(() => {});
-        break;
+      if (timedOut) void promptRun.catch(() => {});
+    };
+    const runStopped = () => aborted || timedOut || deadline.timedOut() || checkContext();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (options.signal?.aborted === true || runStopped()) break;
+      if (attempt === 1) {
+        if (structuredCapture === undefined || structuredCapture.json !== undefined) break;
+        structuredRetried = true;
+      }
+      await promptBounded(attempt === 0 ? effectivePrompt : structuredRetryPrompt(structuredCapture!));
+      if (timedOut) break;
+      if (attempt === 0) {
+        // Background children this agent started report before it does — and
+        // before the structured retry, so a structured agent still ends on its
+        // capture. Only an agent with nested tools can own any.
+        await drainChildren(
+          session,
+          nestedTools.length > 0 && nestedRuntime ? { manager: nestedRuntime.manager, parentAgentId: nestedRuntime.parentAgentId } : undefined,
+          { stopped: runStopped, prompt: promptBounded, expired: deadline.expired },
+          options.signal, startLen, 0, // a fresh agent: every child is this run's
+        );
+        if (timedOut) break;
       }
     }
   } finally {
@@ -1548,12 +1646,15 @@ export async function resumeAgent(
     signal?: AbortSignal;
     /** Wall-clock ceiling for this resume, in ms. 0/undefined = project default. */
     runDeadlineMs?: number;
+    /** Drain the children this resumed turn starts, as `runAgent` does. */
+    children?: ChildDrain;
   } = {},
 ): Promise<{ text: string; failure?: string; timedOut: boolean; contextAborted: boolean; contextSteered: boolean; steered: boolean; contextGuardState: ContextGuardState }> {
   // Boundary for the history fallback: the session already holds prior turns,
   // so only assistant text produced by THIS resume prompt counts as its output
   // — a failed resume must not surface the previous turn's answer (#144).
   const startLen = session.messages.length;
+  const startedAt = Date.now();
   const collector = collectResponseText(session);
   const cleanupAbort = forwardAbortSignal(session, options.signal);
   // A resume is a run: same wall-clock bound, same reason (#b1).
@@ -1630,9 +1731,9 @@ export async function resumeAgent(
 
   let timedOut = false;
   try {
-    if (options.signal?.aborted !== true && !checkContext()) {
+    const promptBounded = async (text: string, promptOptions?: { expandPromptTemplates?: boolean }): Promise<void> => {
       options.onPromptDelivered?.();
-      const promptRun = session.prompt(prompt).then(() => false);
+      const promptRun = (promptOptions ? session.prompt(text, promptOptions) : session.prompt(text)).then(() => false);
       try {
         timedOut = await Promise.race([promptRun, deadline.expired.then(() => true)]);
       } catch (error) {
@@ -1640,6 +1741,17 @@ export async function resumeAgent(
         timedOut = true;
       }
       if (timedOut) void promptRun.catch(() => {});
+    };
+    if (options.signal?.aborted !== true && !checkContext()) {
+      await promptBounded(prompt);
+      if (!timedOut) {
+        await drainChildren(
+          session,
+          options.children,
+          { stopped: () => timedOut || deadline.timedOut() || checkContext(), prompt: promptBounded, expired: deadline.expired },
+          options.signal, startLen, startedAt,
+        );
+      }
     }
   } finally {
     collector.unsubscribe();

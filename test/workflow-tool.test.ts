@@ -19,9 +19,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initTheme } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AgentManager } from "../src/agent-manager.js";
+import { AgentManager } from "../src/agent-manager.js";
 import { SUBAGENT_TOOL_NAMES } from "../src/agent-runner.js";
 import { NO_FALLBACK, registerAgents, setFallbackSubagent } from "../src/agent-types.js";
+import { NOTIFICATION_HOLD_MS } from "../src/completion-outbox.js";
 import subagentsExtension, { WORKFLOW_ENTRY_TYPE, WORKFLOW_FILE_FLAG } from "../src/index.js";
 import { isScopeModelsEnabled, setScopeModelsEnabled } from "../src/model-scope.js";
 import type { AgentRecord } from "../src/types.js";
@@ -669,6 +670,84 @@ describe("SubagentWorkflow tool — script vs scriptPath vs name", () => {
     expect(existsSync(scriptLine!.slice("Script: ".length))).toBe(true);
   });
 
+  it("announces the run on pi.events — started once, then settled, no progress push", async () => {
+    const result = await tools.get("SubagentWorkflow").execute("tc-ev", { script: inlineScript }, undefined, undefined, workflowCtx());
+    const runId = /Task ID: (\S+)/.exec(textOf(result))![1];
+    const wf = () => booted.pi.events.emit.mock.calls.filter(([e]: [string]) => e.startsWith("subagents:workflow_"));
+
+    // started fires synchronously, before the first agent, carrying the summary.
+    expect(wf()[0][0]).toBe("subagents:workflow_started");
+    expect(wf()[0][1]).toMatchObject({
+      id: runId, name: "from-inline", description: "inline source",
+      status: "running", toolCallId: "tc-ev", agentCount: 0,
+    });
+
+    // settled fires once the detached run completes.
+    await vi.waitFor(() => expect(wf().map(([e]: [string]) => e)).toContain("subagents:workflow_settled"));
+    expect(wf().at(-1)![1]).toMatchObject({ id: runId, name: "from-inline", status: "completed", agentCount: 0 });
+
+    // Only the two lifecycle events — progress is pulled via workflow_get, never pushed.
+    expect(wf().map(([e]: [string]) => e)).toEqual(["subagents:workflow_started", "subagents:workflow_settled"]);
+    // The script returned nothing and the call passed no args.
+    expect(wf().at(-1)![1]).not.toHaveProperty("result");
+    expect(wf()[0][1]).not.toHaveProperty("args");
+  });
+
+  it("carries the call's args on workflow_started, and args and log lines on workflow_get", async () => {
+    const wf = () => booted.pi.events.emit.mock.calls.filter(([e]: [string]) => e.startsWith("subagents:workflow_"));
+    const context = workflowCtx();
+    await booted.lifecycle.get("session_start")?.({}, context);
+
+    const result = await tools.get("SubagentWorkflow").execute(
+      "tc-args", { script: `${inlineScript}log("reviewing " + args.pr);\n`, args: { pr: 123 } },
+      undefined, undefined, context,
+    );
+    const runId = /Task ID: (\S+)/.exec(textOf(result))![1];
+
+    expect(wf()[0]).toEqual(["subagents:workflow_started", expect.objectContaining({ id: runId, args: { pr: 123 } })]);
+    await vi.waitFor(() => expect(wf().map(([e]: [string]) => e)).toContain("subagents:workflow_settled"));
+    expect(wf().at(-1)![1]).not.toHaveProperty("args");
+
+    const [, workflowGet] = booted.pi.events.on.mock.calls.find(([c]: [string]) => c === "subagents:rpc:workflow_get")!;
+    await workflowGet({ requestId: "wg-args", workflowId: runId });
+    const [, reply] = booted.pi.events.emit.mock.calls.find(([c]: [string]) => c === "subagents:rpc:workflow_get:reply:wg-args")!;
+    expect(reply.data.workflow.args).toEqual({ pr: 123 });
+    expect(reply.data.workflow.logs).toEqual([expect.stringContaining("reviewing 123")]);
+  });
+
+  it("carries the script's return value on workflow_settled, and omits it when the run fails", async () => {
+    const settled = () => booted.pi.events.emit.mock.calls.filter(([e]: [string]) => e === "subagents:workflow_settled");
+    const context = workflowCtx();
+    await booted.lifecycle.get("session_start")?.({}, context);
+
+    // Longer than the notification's 4000-char cap: the bus must not truncate.
+    const result = await tools.get("SubagentWorkflow").execute(
+      "tc-res", { script: `${inlineScript}return { findings: [{ file: "a.ts" }], body: "x".repeat(5000) };\n` },
+      undefined, undefined, context,
+    );
+    const runId = /Task ID: (\S+)/.exec(textOf(result))![1];
+    await vi.waitFor(() => expect(settled()).toHaveLength(1));
+    const payload = settled()[0][1];
+    expect(payload).toMatchObject({ status: "completed", result: { findings: [{ file: "a.ts" }] } });
+    expect(payload.result.body).toHaveLength(5000);
+
+    // A listener mutating its payload must not reach the run: workflow_get still
+    // returns what the script returned.
+    payload.result.findings[0].file = "mutated";
+    const [, workflowGet] = booted.pi.events.on.mock.calls.find(([c]: [string]) => c === "subagents:rpc:workflow_get")!;
+    await workflowGet({ requestId: "wg-1", workflowId: runId });
+    const [, reply] = booted.pi.events.emit.mock.calls.find(([c]: [string]) => c === "subagents:rpc:workflow_get:reply:wg-1")!;
+    expect(reply.data.workflow.result.findings[0].file).toBe("a.ts");
+
+    await tools.get("SubagentWorkflow").execute(
+      "tc-res-fail", { script: `${inlineScript}throw new Error("script blew up");\n` },
+      undefined, undefined, workflowCtx(),
+    );
+    await vi.waitFor(() => expect(settled()).toHaveLength(2));
+    expect(settled()[1][1]).toMatchObject({ status: "failed" });
+    expect(settled()[1][1]).not.toHaveProperty("result");
+  });
+
   it("prefers scriptPath over script when both are given", async () => {
     const path = join(hermetic.dir, "wf.js");
     writeFileSync(path, fileScript);
@@ -994,8 +1073,13 @@ describe("SubagentWorkflow tool — script vs scriptPath vs name", () => {
 
     await booted.lifecycle.get("session_shutdown")?.({}, workflowCtx());
 
-    const sent = await awaitNotification(startedTaskId(result));
-    expect(String(sent[0].content)).toContain("<status>Stopped</status>");
+    // The run settles as stopped. Its notice is dropped: the session it would
+    // report into is gone, and sending it would start a turn there.
+    const settled = () => booted.pi.events.emit.mock.calls.filter(([e]: [string]) => e === "subagents:workflow_settled");
+    await vi.waitFor(() => expect(settled()).toHaveLength(1), { timeout: 4_000 });
+    expect(settled()[0][1]).toMatchObject({ id: startedTaskId(result), status: "killed" });
+    await new Promise(resolve => setTimeout(resolve, NOTIFICATION_HOLD_MS + 50));
+    expect(booted.pi.sendMessage.mock.calls.some((c: any[]) => String(c[0]?.content).includes(startedTaskId(result)))).toBe(false);
   });
 
   it("reports a script that threw, rather than a run that quietly ended", async () => {
@@ -1025,6 +1109,59 @@ describe("SubagentWorkflow tool — script vs scriptPath vs name", () => {
     const sent = await awaitNotification(startedTaskId(result));
     expect(String(sent[0].content)).toContain("control characters");
     expect(sent[0].details).toMatchObject({ status: "error" });
+  });
+});
+
+describe("SubagentWorkflow — agent files edited mid-session (#483)", () => {
+  const modelA = { id: "model-a", name: "A", provider: "anthropic" };
+  const modelB = { id: "model-b", name: "B", provider: "anthropic" };
+  const scout = (model: string) => `---\ndescription: scouts\nmodel: ${model}\n---\nbody`;
+  let hermetic: Hermetic;
+  let booted: ReturnType<typeof makePi>;
+
+  beforeEach(() => {
+    hermetic = hermeticDir({
+      settings: { schedulingEnabled: false, workflowsEnabled: true },
+      agentFiles: { scout: scout("anthropic/model-a") },
+    });
+    booted = makePi();
+    subagentsExtension(booted.pi);
+  });
+
+  afterEach(async () => {
+    await flush();
+    hermetic.restore();
+    vi.restoreAllMocks();
+  });
+
+  it("spawns children from the agent file as it is now, not as it was at boot", async () => {
+    const spawnAndWait = vi
+      .spyOn(AgentManager.prototype, "spawnAndWait")
+      .mockImplementation(async (_pi, _ctx, _type, _prompt, _options, onSpawned) => {
+        onSpawned?.("agent-1");
+        return { id: "agent-1", record: record() };
+      });
+    writeFileSync(join(hermetic.dir, ".pi", "agents", "scout.md"), scout("anthropic/model-b"));
+
+    const models = [modelA, modelB];
+    const script = `${inlineScript}await agent("go", { agentType: "scout" });\n`;
+    await booted.tools.get("SubagentWorkflow").execute(
+      "tc-483",
+      { script },
+      undefined,
+      undefined,
+      ctx({
+        cwd: hermetic.dir,
+        modelRegistry: {
+          find: vi.fn((provider: string, id: string) => models.find(m => m.provider === provider && m.id === id)),
+          getAvailable: vi.fn(() => models),
+        },
+      }),
+    );
+
+    await vi.waitFor(() => expect(spawnAndWait).toHaveBeenCalled(), { timeout: 10_000 });
+    expect(spawnAndWait.mock.calls[0][2]).toBe("scout");
+    expect((spawnAndWait.mock.calls[0][4] as any).model).toBe(modelB);
   });
 });
 
@@ -1145,29 +1282,76 @@ describe("--subagents-workflow-file", () => {
     expect(booted.pi.appendEntry).not.toHaveBeenCalledWith(WORKFLOW_ENTRY_TYPE, expect.anything());
   });
 
-  it("renders the finished run as a session entry and hands it to the model as next-turn context", async () => {
+  /** The quiet `workflow-result` message the interactive flag path sent, once it has. */
+  const flagResult = (booted: ReturnType<typeof makePi>) =>
+    booted.pi.sendMessage.mock.calls.find((c: any[]) => c[0]?.customType === "workflow-result");
+
+  it("renders the finished run as a session entry and hands the result to the next turn", async () => {
     const path = join(hermetic.dir, "flow.js");
     writeFileSync(path, `${fileScript}log("scanned");\nreturn "all clear";\n`);
     const booted = makePi({ [WORKFLOW_FILE_FLAG]: path });
     subagentsExtension(booted.pi);
 
     await booted.lifecycle.get("session_start")?.({}, uiCtx());
-    await vi.waitFor(
-      () => expect(booted.pi.appendEntry).toHaveBeenCalledWith(WORKFLOW_ENTRY_TYPE, expect.anything()),
-      { timeout: 10_000 },
-    );
+    await vi.waitFor(() => expect(flagResult(booted)).toBeTruthy(), { timeout: 10_000 });
 
     const [, data] = booted.pi.appendEntry.mock.calls.find((c: any[]) => c[0] === WORKFLOW_ENTRY_TYPE)!;
     expect(data).toMatchObject({ name: "from-file", status: "completed" });
     // The card is rebuilt from this log, so the entry has to carry it.
     expect(data.progress).toContainEqual({ type: "workflow_log", message: "scanned" });
 
-    // nextTurn, not followUp: a flag-launched run puts its result in context
-    // without forcing a turn the user never asked for.
-    const sent = booted.pi.sendMessage.mock.calls.find((c: any[]) => c[0]?.customType === "workflow-result");
-    expect(sent, "the run's outcome must reach the model").toBeTruthy();
-    expect(sent![1]).toMatchObject({ deliverAs: "nextTurn" });
-    expect(String(sent![0].content)).toContain("<result>all clear</result>");
+    // Interactive: a user-launched startup workflow is context for the user's
+    // next turn, not an unprompted one — delivered quietly, never through the
+    // outbox that would wake an idle session.
+    const [message, options] = flagResult(booted)!;
+    expect(message.display).toBe(false);
+    expect(options).toMatchObject({ deliverAs: "nextTurn" });
+    expect(String(message.content)).toContain("<result>all clear</result>");
+    expect(booted.pi.sendMessage.mock.calls.some((c: any[]) => c[0]?.customType === "subagent-notification")).toBe(false);
+  });
+
+  it("still hands the result to the model when the session entry can no longer be saved (#309)", async () => {
+    const path = join(hermetic.dir, "flow.js");
+    writeFileSync(path, `${fileScript}return "all clear";\n`);
+    const booted = makePi({ [WORKFLOW_FILE_FLAG]: path });
+    subagentsExtension(booted.pi);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    await booted.lifecycle.get("session_start")?.({}, uiCtx());
+    // A run that settles after /new or /reload holds a stale `pi`, which throws.
+    booted.pi.appendEntry.mockImplementation(() => { throw new Error("ctx is stale after session replacement"); });
+    await vi.waitFor(() => expect(flagResult(booted)).toBeTruthy(), { timeout: 10_000 });
+
+    expect(warn.mock.calls.some((c: any[]) => /result card could not be saved/.test(String(c[0])))).toBe(true);
+  });
+
+  it.each([
+    ["no prompt ever started a run", false, "quit", true],
+    ["a prompt started a run", true, "quit", false],
+    ["the session is reloading", false, "reload", false],
+  ])("under -p, warns that the flag needs a prompt only when %s", async (_label, started, reason, warns) => {
+    const path = join(hermetic.dir, "flow.js");
+    // Slow enough to still be running at shutdown.
+    writeFileSync(path, `${fileScript}let n = 0; for (let i = 0; i < 1e10; i++) n += i;\nreturn "late";\n`);
+    const booted = makePi({ [WORKFLOW_FILE_FLAG]: path });
+    subagentsExtension(booted.pi);
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const context = ctx({ cwd: hermetic.dir, mode: "print" });
+
+    await booted.lifecycle.get("session_start")?.({}, context);
+    if (started) await booted.lifecycle.get("agent_start")?.({}, context);
+    await booted.lifecycle.get("session_shutdown")?.({ reason }, context);
+
+    const warned = stderr.mock.calls.some((c: any[]) => String(c[0]).includes("needs a prompt"));
+    expect(warned).toBe(warns);
+    // Shutdown stops the run either way; the warning only explains why.
+    const settled = () => booted.pi.events.emit.mock.calls.filter(([e]: [string]) => e === "subagents:workflow_settled");
+    await vi.waitFor(() => expect(settled()[0]?.[1]).toMatchObject({ status: "killed" }), { timeout: 4_000 });
+    // The run settles after its session is gone: no card to save (pi would
+    // throw on the stale append) and no notice to start a turn there.
+    await new Promise(resolve => setTimeout(resolve, NOTIFICATION_HOLD_MS + 50));
+    expect(booted.pi.appendEntry.mock.calls.some((c: any[]) => c[0] === WORKFLOW_ENTRY_TYPE)).toBe(false);
+    expect(booted.pi.sendMessage.mock.calls.some((c: any[]) => c[0]?.customType === "subagent-notification")).toBe(false);
   });
 
   it("renders the persisted entry through the shared workflow card layout", async () => {

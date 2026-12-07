@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { NO_FALLBACK } from "./agent-types.js";
 import { projectReadScopes } from "./project-scope.js";
-import type { AgentMentionMode, JoinMode, ViewerMarkdownMode, WidgetMode } from "./types.js";
+import type { AgentMentionMode, CacheRetentionSetting, JoinMode, ViewerMarkdownMode, WidgetMode } from "./types.js";
 
 export interface SubagentsSettings {
   maxConcurrent?: number;
@@ -70,6 +70,13 @@ export interface SubagentsSettings {
    * notification is still the way home.
    */
   waitCeilingMs?: number;
+  /**
+   * How long a headless parent (`pi -p`, JSON mode) waits, in minutes, for
+   * background agents and workflows after its turn ends before stopping them —
+   * `0` = no limit, the default. Claude Code's equivalent ceiling is 10 minutes
+   * (`CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`), so `10` matches it.
+   */
+  headlessWaitMinutes?: number;
   defaultJoinMode?: JoinMode;
   /**
    * Whether a top-level `Agent` spawn that doesn't say runs detached.
@@ -79,9 +86,9 @@ export interface SubagentsSettings {
    * returned its result inline.
    *
    * Top-level only. Nested spawns (a subagent spawning its own) always default
-   * to foreground regardless of this setting — see `nested-tools.ts`, where a
-   * detached child would be killed by `abortOwnedChildren` when its parent
-   * settles, with no notification path to deliver its result.
+   * to foreground regardless of this setting — see `nested-tools.ts`. A
+   * detached nested child reports only to its parent, whose run the runner
+   * holds open until it does (`drainChildren` in `agent-runner.ts`).
    *
    * An explicit `run_in_background` on the call, or in the agent file's
    * frontmatter, overrides this in both directions; the setting only decides
@@ -183,6 +190,15 @@ export interface SubagentsSettings {
    * nested under the spawning session in pi's `/resume`.
    */
   rememberAgents?: boolean;
+  /**
+   * Prompt-cache retention for subagent model calls: `none`, `short` (5 min on
+   * Anthropic) or `long` (1 hour). Defaults to `inherit`, which leaves pi's
+   * default — and its `PI_CACHE_RETENTION` environment variable — in charge.
+   * Per-agent `cache_retention:` frontmatter overrides it, and a request that
+   * sets its own retention (compaction passes `none`) keeps it. The parent
+   * session is never affected. Read at spawn.
+   */
+  cacheRetention?: CacheRetentionSetting;
   /**
    * Display mode for the persistent above-editor agent widget:
    *   - `all`: show every agent (foreground + background).
@@ -368,6 +384,7 @@ export interface SettingsAppliers {
   setGraceTurns: (n: number) => void;
   setRunDeadlineMs: (n: number | undefined) => void;
   setWaitCeilingMs: (n: number | undefined) => void;
+  setHeadlessWaitMinutes: (n: number) => void;
   setDefaultJoinMode: (mode: JoinMode) => void;
   setBackgroundByDefault: (b: boolean) => void;
   setSchedulingEnabled: (b: boolean) => void;
@@ -378,6 +395,7 @@ export interface SettingsAppliers {
   setFleetView: (b: boolean) => void;
   setAgentMentions: (mode: AgentMentionMode) => void;
   setRememberAgents: (b: boolean) => void;
+  setCacheRetention: (v: CacheRetentionSetting) => void;
   setWidgetMode: (mode: WidgetMode) => void;
   setOutputTranscript: (b: boolean) => void;
   setWorktreeIsolation: (b: boolean) => void;
@@ -400,6 +418,7 @@ const VALID_TOOL_DESCRIPTION_MODES: ReadonlySet<string> = new Set<ToolDescriptio
 const VALID_WIDGET_MODES: ReadonlySet<string> = new Set<WidgetMode>(["all", "background", "off"]);
 const VALID_VIEWER_MARKDOWN_MODES: ReadonlySet<string> = new Set<ViewerMarkdownMode>(["off", "assistant", "all"]);
 const VALID_AGENT_MENTION_MODES: ReadonlySet<string> = new Set<AgentMentionMode>(["model", "direct", "off"]);
+const VALID_CACHE_RETENTIONS: ReadonlySet<string> = new Set<CacheRetentionSetting>(["inherit", "none", "short", "long"]);
 
 // Sanity ceilings — prevent hand-edited configs from asking for values that
 // make no operational sense (e.g. 1e6 concurrent subagents). Permissive enough
@@ -407,6 +426,7 @@ const VALID_AGENT_MENTION_MODES: ReadonlySet<string> = new Set<AgentMentionMode>
 const MAX_CONCURRENT_CEILING = 1024;
 const MAX_TURNS_CEILING = 10_000;
 const GRACE_TURNS_CEILING = 1_000;
+const HEADLESS_WAIT_MINUTES_CEILING = 24 * 60;
 const SUBAGENT_DEPTH_CEILING = 16;
 /** 24h. Past this a "deadline" is indistinguishable from none, and reads as a typo. */
 const DEADLINE_MS_CEILING = 24 * 60 * 60_000;
@@ -486,6 +506,13 @@ function sanitize(raw: unknown): SubagentsSettings {
     out.waitCeilingMs = r.waitCeilingMs as number;
   }
   if (
+    Number.isInteger(r.headlessWaitMinutes) &&
+    (r.headlessWaitMinutes as number) >= 0 &&
+    (r.headlessWaitMinutes as number) <= HEADLESS_WAIT_MINUTES_CEILING
+  ) {
+    out.headlessWaitMinutes = r.headlessWaitMinutes as number;
+  }
+  if (
     Number.isInteger(r.maxSubagentDepth) &&
     (r.maxSubagentDepth as number) >= 0 &&
     (r.maxSubagentDepth as number) <= SUBAGENT_DEPTH_CEILING
@@ -525,6 +552,9 @@ function sanitize(raw: unknown): SubagentsSettings {
   }
   if (typeof r.rememberAgents === "boolean") {
     out.rememberAgents = r.rememberAgents;
+  }
+  if (typeof r.cacheRetention === "string" && VALID_CACHE_RETENTIONS.has(r.cacheRetention)) {
+    out.cacheRetention = r.cacheRetention as CacheRetentionSetting;
   }
   if (typeof r.widgetMode === "string" && VALID_WIDGET_MODES.has(r.widgetMode)) {
     out.widgetMode = r.widgetMode as WidgetMode;
@@ -638,6 +668,7 @@ export function applySettings(s: SubagentsSettings, appliers: SettingsAppliers):
   if (typeof s.graceTurns === "number") appliers.setGraceTurns(s.graceTurns);
   if (typeof s.runDeadlineMs === "number") appliers.setRunDeadlineMs(s.runDeadlineMs);
   if (typeof s.waitCeilingMs === "number") appliers.setWaitCeilingMs(s.waitCeilingMs);
+  if (typeof s.headlessWaitMinutes === "number") appliers.setHeadlessWaitMinutes(s.headlessWaitMinutes);
   if (typeof s.maxSubagentDepth === "number") appliers.setMaxSubagentDepth(s.maxSubagentDepth);
   if (typeof s.fallbackSubagent === "string") appliers.setFallbackSubagent(s.fallbackSubagent);
   if (s.defaultJoinMode) appliers.setDefaultJoinMode(s.defaultJoinMode);
@@ -650,6 +681,7 @@ export function applySettings(s: SubagentsSettings, appliers: SettingsAppliers):
   if (typeof s.fleetView === "boolean") appliers.setFleetView(s.fleetView);
   if (s.agentMentions) appliers.setAgentMentions(s.agentMentions);
   if (typeof s.rememberAgents === "boolean") appliers.setRememberAgents(s.rememberAgents);
+  if (s.cacheRetention) appliers.setCacheRetention(s.cacheRetention);
   if (s.widgetMode) appliers.setWidgetMode(s.widgetMode);
   if (typeof s.outputTranscript === "boolean") appliers.setOutputTranscript(s.outputTranscript);
   if (typeof s.worktreeIsolation === "boolean") appliers.setWorktreeIsolation(s.worktreeIsolation);

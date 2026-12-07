@@ -5,7 +5,9 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { createAgentSession, createCodemodeExtension, createMcpExtension, createToolSearchExtension, DefaultResourceLoader, getAgentDir, SessionManager, SettingsManager, } from "@earendil-works/pi-coding-agent";
+import { abortable } from "./abortable.js";
 import { BUILTIN_TOOL_NAMES, getAgentConfig, getConfig, getMemoryToolNames, getReadOnlyMemoryToolNames, getToolNamesForType } from "./agent-types.js";
+import { getCacheRetention, installCacheRetention } from "./cache-retention.js";
 import { runInChildSessionContext } from "./child-context.js";
 import { buildParentContext, extractText } from "./context.js";
 import { ContextGuard, getContextGuardDefaults, resolveContextThresholds, setContextGuardDefaults } from "./context-guard.js";
@@ -14,7 +16,7 @@ import { DEFAULT_AGENTS } from "./default-agents.js";
 import { detectEnv } from "./env.js";
 import { chooseUnpinnedHelper, UNPINNED_HELPER_REFUSAL } from "./helper-model-policy.js";
 import { buildMemoryBlock, buildReadOnlyMemoryBlock } from "./memory.js";
-import { createNestedSubagentTools, getMaxSubagentDepth } from "./nested-tools.js";
+import { createNestedSubagentTools, formatChildCompletions, getMaxSubagentDepth } from "./nested-tools.js";
 import { projectReadScopes } from "./project-scope.js";
 import { buildAgentPrompt, inheritableParentPrompt } from "./prompts.js";
 import { preloadSkills } from "./skill-loader.js";
@@ -559,6 +561,61 @@ function finalTurnError(session, startIndex = 0) {
     return undefined;
 }
 /**
+ * Keep an agent's run open while background children it started are still
+ * running, and hand it each batch of their results as a further turn — the
+ * main session's headless drain, one level down. Without it the run ends
+ * first, the manager stops the children, and their work is lost while the
+ * agent's answer calls them "running".
+ *
+ * Results the agent already read (`get_subagent_result`, an inline resume)
+ * are marked consumed and not sent again; neither are children started before
+ * `since` — a resume's earlier, cut-short run owned those, and the agent can
+ * still fetch them by id. Ends when nothing is pending, the run is stopped
+ * (signal, turn limit, deadline, context guard), or its last turn failed; the
+ * manager's `abortOwnedChildren` then stops whatever is left, as before.
+ */
+async function drainChildren(session, drain, control, signal, startIndex, since) {
+    if (!drain)
+        return;
+    while (!control.stopped() && signal?.aborted !== true && finalTurnError(session, startIndex) === undefined) {
+        const unread = drain.manager.settledChildren(drain.parentAgentId)
+            .filter(r => !r.resultConsumed && r.startedAt >= since);
+        if (unread.length > 0) {
+            for (const r of unread)
+                r.resultConsumed = true;
+            await control.prompt(formatChildCompletions(unread));
+            continue;
+        }
+        // No prompt is active while it waits, so pi only queues a steer (the
+        // record still says "running", so steering is accepted). Run it as the next
+        // turn rather than leave it until a child finishes. Already expanded when
+        // it was queued, hence no second expansion.
+        if (session.getSteeringMessages().length > 0) {
+            await control.prompt(session.clearQueue().steering.join("\n\n"), { expandPromptTemplates: false });
+            continue;
+        }
+        let unsubscribe = () => { };
+        const steered = new Promise(resolve => {
+            unsubscribe = session.subscribe(event => {
+                if (event.type === "queue_update" && event.steering.length > 0)
+                    resolve();
+            });
+        });
+        try {
+            const childPending = drain.manager.waitForChild(drain.parentAgentId);
+            const woke = await abortable(Promise.race([childPending, steered.then(() => true), control.expired.then(() => false)]), signal);
+            if (!woke)
+                return;
+        }
+        catch {
+            return; // stopped while waiting: the settle path stops the children
+        }
+        finally {
+            unsubscribe();
+        }
+    }
+}
+/**
  * Wire an AbortSignal to abort a session.
  * Returns a cleanup function to remove the listener.
  */
@@ -1032,6 +1089,8 @@ export async function runAgent(ctx, type, prompt, options) {
         sessionOpts.thinkingLevel = thinkingLevel;
     }
     const { session } = await runInChildSessionContext(() => createAgentSession(sessionOpts));
+    // Before bindExtensions, so session_start handlers already see the wrapper.
+    installCacheRetention(session, agentConfig?.cacheRetention ?? getCacheRetention());
     // Named before extensions bind so the parent auto-namer keeps this name.
     const role = agentConfig?.name ?? type;
     session.setSessionName(options.agentId ? `${role}#${options.agentId.slice(0, 8)}` : role);
@@ -1200,17 +1259,10 @@ export async function runAgent(ctx, type, prompt, options) {
     let timedOut = false;
     let structuredRetried = false;
     try {
-        for (let attempt = 0; attempt < 2; attempt++) {
-            if (options.signal?.aborted === true || aborted || deadline.timedOut() || checkContext())
-                break;
-            if (attempt === 1) {
-                if (structuredCapture === undefined || structuredCapture.json !== undefined)
-                    break;
-                structuredRetried = true;
-            }
+        // One prompt under the deadline race; sets `timedOut` when the wall clock wins.
+        const promptBounded = async (text, promptOptions) => {
             options.onPromptDelivered?.();
-            const nextPrompt = attempt === 0 ? effectivePrompt : structuredRetryPrompt(structuredCapture);
-            const promptRun = session.prompt(nextPrompt).then(() => false);
+            const promptRun = (promptOptions ? session.prompt(text, promptOptions) : session.prompt(text)).then(() => false);
             try {
                 timedOut = await Promise.race([promptRun, deadline.expired.then(() => true)]);
             }
@@ -1219,9 +1271,28 @@ export async function runAgent(ctx, type, prompt, options) {
                     throw error;
                 timedOut = true;
             }
-            if (timedOut) {
+            if (timedOut)
                 void promptRun.catch(() => { });
+        };
+        const runStopped = () => aborted || timedOut || deadline.timedOut() || checkContext();
+        for (let attempt = 0; attempt < 2; attempt++) {
+            if (options.signal?.aborted === true || runStopped())
                 break;
+            if (attempt === 1) {
+                if (structuredCapture === undefined || structuredCapture.json !== undefined)
+                    break;
+                structuredRetried = true;
+            }
+            await promptBounded(attempt === 0 ? effectivePrompt : structuredRetryPrompt(structuredCapture));
+            if (timedOut)
+                break;
+            if (attempt === 0) {
+                // Background children this agent started report before it does — and
+                // before the structured retry, so a structured agent still ends on its
+                // capture. Only an agent with nested tools can own any.
+                await drainChildren(session, nestedTools.length > 0 && nestedRuntime ? { manager: nestedRuntime.manager, parentAgentId: nestedRuntime.parentAgentId } : undefined, { stopped: runStopped, prompt: promptBounded, expired: deadline.expired }, options.signal, startLen, 0);
+                if (timedOut)
+                    break;
             }
         }
     }
@@ -1262,6 +1333,7 @@ export async function resumeAgent(session, prompt, options = {}) {
     // so only assistant text produced by THIS resume prompt counts as its output
     // — a failed resume must not surface the previous turn's answer (#144).
     const startLen = session.messages.length;
+    const startedAt = Date.now();
     const collector = collectResponseText(session);
     const cleanupAbort = forwardAbortSignal(session, options.signal);
     // A resume is a run: same wall-clock bound, same reason (#b1).
@@ -1334,9 +1406,9 @@ export async function resumeAgent(session, prompt, options = {}) {
     });
     let timedOut = false;
     try {
-        if (options.signal?.aborted !== true && !checkContext()) {
+        const promptBounded = async (text, promptOptions) => {
             options.onPromptDelivered?.();
-            const promptRun = session.prompt(prompt).then(() => false);
+            const promptRun = (promptOptions ? session.prompt(text, promptOptions) : session.prompt(text)).then(() => false);
             try {
                 timedOut = await Promise.race([promptRun, deadline.expired.then(() => true)]);
             }
@@ -1347,6 +1419,12 @@ export async function resumeAgent(session, prompt, options = {}) {
             }
             if (timedOut)
                 void promptRun.catch(() => { });
+        };
+        if (options.signal?.aborted !== true && !checkContext()) {
+            await promptBounded(prompt);
+            if (!timedOut) {
+                await drainChildren(session, options.children, { stopped: () => timedOut || deadline.timedOut() || checkContext(), prompt: promptBounded, expired: deadline.expired }, options.signal, startLen, startedAt);
+            }
         }
     }
     finally {
