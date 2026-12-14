@@ -1540,7 +1540,10 @@ export async function runAgent(
       turnCount++;
       options.onTurnEnd?.(turnCount);
       if (!contextStopped && maxTurns != null) {
-        if (!softLimitReached && turnCount >= maxTurns) {
+        // Only a turn that ran tools leads to another one. A turn without them
+        // was the agent's final answer: steering it then forces one more reply
+        // that replaces that answer and marks a finished run as partial.
+        if (!softLimitReached && turnCount >= maxTurns && event.toolResults.length > 0) {
           softLimitReached = true;
           options.onPromptDelivered?.();
           if (!contextGuard.state.warned) {

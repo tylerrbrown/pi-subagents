@@ -3422,14 +3422,17 @@ describe("agent-runner turn limits", () => {
 
   /**
    * Run an agent whose prompt fires `turns` synthetic turn_end events before it
-   * produces its final message — the same events a real session emits.
+   * produces its final message — the same events a real session emits. Every
+   * turn ran a tool, so the loop continues, unless `lastTurnIsFinalAnswer`
+   * makes the last one a plain reply.
    */
-  async function runWithTurns(turns: number, options: Record<string, unknown> = {}) {
+  async function runWithTurns(turns: number, options: Record<string, unknown> = {}, lastTurnIsFinalAnswer = false) {
     vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig());
     const { session, listeners } = createSession("OK");
     session.prompt.mockImplementation(async () => {
       for (let i = 0; i < turns; i++) {
-        for (const l of [...listeners]) l({ type: "turn_end" });
+        const toolResults = lastTurnIsFinalAnswer && i === turns - 1 ? [] : [{ role: "toolResult" }];
+        for (const l of [...listeners]) l({ type: "turn_end", toolResults });
       }
       session.messages.push({ role: "assistant", content: [{ type: "text", text: "OK" }] });
     });
@@ -3452,6 +3455,17 @@ describe("agent-runner turn limits", () => {
     expect(session.steer.mock.calls[0][0]).toContain("turn limit");
     expect(session.abort).not.toHaveBeenCalled();
     expect(result.steered).toBe(true);
+  });
+
+  // A one-turn agent that answered used to be told to wrap up, and its second
+  // reply replaced the answer.
+  it("does not steer an agent whose turn at the limit was its final answer", async () => {
+    for (const turns of [1, 5]) {
+      const { session, result } = await runWithTurns(turns, { maxTurns: turns }, true);
+      expect(session.steer).not.toHaveBeenCalled();
+      expect(session.abort).not.toHaveBeenCalled();
+      expect(result.steered).toBe(false);
+    }
   });
 
   it("does not re-steer on every turn once the soft limit latched", async () => {
