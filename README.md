@@ -1272,7 +1272,6 @@ src/
   custom-agents.ts    # Load user-defined agents from .pi/agents/, .agents/agents/, global agents, and pi packages
   package-resources.ts # Agents/workflows declared by installed pi packages (pi.subagents manifest)
   agent-types.ts      # Unified agent registry (defaults + user), tool name resolution
-  agent-file-toggle.ts # Locate/edit an agent's .md: enabled: toggle, eject to frontmatter
   agent-color.ts      # Claude Code/Agency Agents name color parsing and badge rendering
   agent-source-badge.ts # /agents → Agent types: source badge, legend, highlighted-row description
 
@@ -1337,10 +1336,8 @@ src/
     conversation-viewer.ts # Live conversation overlay for viewing agent sessions
     viewer-keys.ts        # Viewer scroll, expand and jump keys, resolved through user keybindings
     agent-mention.ts      # `@` roster (running, resumable, and startable agents) + popup rows
-    agents-menu.ts        # /agents root menu, running agents, agent types and detail, create wizards
     schedule-menu.ts      # /agents → Scheduled jobs submenu
     workflow-menu.ts      # /agents → Workflows submenu; opens the run inspector (also from FleetView)
-    settings-menu.ts      # /agents → Settings page: filter, focus, number editor, terminal-sized list
     select-item.ts        # Collision-safe ctx.ui.select wrapper (numbered rows)
     workflow-card.ts      # Inline workflow card (tool result and session entry)
     workflow-card-redraw.ts # When a background run's inline card redraws (per renderer mode)
