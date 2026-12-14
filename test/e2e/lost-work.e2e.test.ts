@@ -13,14 +13,13 @@
  * runs pin `live: false`, since a real model has no reason to emit these calls.
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxText, fauxToolCall } from "@earendil-works/pi-ai";
 import { type AgentSession, createEventBus, type EventBus, SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  agentCall,
   isSubagentContext,
   type PrintModeRun,
   type RunPrintModeOptions,
@@ -116,143 +115,6 @@ afterEach(async () => {
 });
 
 describe("background work the previous session lost", () => {
-  it("reports a lost agent to the next session, answers RPC get for it, and resumes it", async () => {
-    const { cwd, sessionDir } = project();
-    const first = SessionManager.create(cwd, sessionDir);
-    let childStarted = false;
-
-    const run1 = await firstSessionEndingMidRun({
-      prompt: "start the audit",
-      cwd,
-      live: false,
-      isolateGlobals: false, // the shared home from project()
-      sessionManager: first,
-      respond: (context) => {
-        if (isSubagentContext(context)) {
-          childStarted = true;
-          return stillWorking();
-        }
-        return asText(context).includes("Agent ID")
-          ? fauxText("started")
-          : agentCall({ prompt: "LOST-AGENT-MARKER audit the parser", description: "Audit the parser", run_in_background: true });
-      },
-    }, () => childStarted);
-    const id = /Agent ID: (\S+)/.exec(toolResultsNamed(run1.parentSession, "Agent").join("\n"))?.[1];
-    expect(id, "the spawn's tool result names the agent").toBeTruthy();
-    const sessionFile = first.getSessionFile();
-    expect(sessionFile).toBeTruthy();
-
-    const bus = createEventBus();
-    const parentContexts: string[] = [];
-    const childContexts: string[] = [];
-    const run2 = await runPrintMode({
-      prompt: "what happened to the audit?",
-      cwd,
-      live: false,
-      isolateGlobals: false, // the shared home from project()
-      sessionManager: SessionManager.open(sessionFile as string, sessionDir),
-      eventBus: bus,
-      maxModelCalls: 24,
-      respond: (context) => {
-        if (isSubagentContext(context)) {
-          childContexts.push(asText(context));
-          return fauxText("RESUMED-REPORT");
-        }
-        parentContexts.push(asText(context));
-        return asText(context).includes("RESUMED-REPORT")
-          ? fauxText("the audit is back on track")
-          : agentCall({ prompt: "Status report, then continue.", description: "Audit the parser", resume: id, run_in_background: false });
-      },
-    });
-    runs.push(run2);
-
-    // The model was told, with the id it needs to resume.
-    expect(parentContexts[0]).toContain(NOTICE);
-    expect(parentContexts[0]).toContain(`<task-id>${id}</task-id>`);
-    // The resume reopened the saved session: the child saw its own first prompt.
-    expect(childContexts.some((c) => c.includes("LOST-AGENT-MARKER"))).toBe(true);
-    expect(run2.responseText).toBe("the audit is back on track");
-
-    // While the agent is live again, `get` answers from memory; the saved
-    // record answers only for an id no longer in memory.
-    const reply = await rpc(bus, "subagents:rpc:get", { agentId: id });
-    expect(reply).toMatchObject({ success: true, data: { agent: { id, status: "completed" } } });
-    expect(reply.data.agent.saved).toBeUndefined();
-  }, 60_000);
-
-  it("keeps the lost agent's session out of pi --continue and /resume, in a folder named after its parent", async () => {
-    const { cwd, sessionDir } = project();
-    const first = SessionManager.create(cwd, sessionDir);
-    let childStarted = false;
-    await firstSessionEndingMidRun({
-      prompt: "start the audit",
-      cwd,
-      live: false,
-      isolateGlobals: false, // the shared home from project()
-      sessionManager: first,
-      respond: (context) => {
-        if (isSubagentContext(context)) {
-          childStarted = true;
-          return stillWorking();
-        }
-        return asText(context).includes("Agent ID")
-          ? fauxText("started")
-          : agentCall({ prompt: "audit the parser", description: "Audit the parser", run_in_background: true });
-      },
-    }, () => childStarted);
-    const parentFile = first.getSessionFile() as string;
-    const childDir = join(sessionDir, first.getSessionId());
-    expect(await waitFor(() => existsSync(childDir) && readdirSync(childDir).some((f) => f.endsWith(".jsonl"))), "the child's session is in its parent's folder").toBe(true);
-    // The child wrote last, as when the process dies mid-run: the newest file
-    // pi could find must still be the parent's.
-    const childFile = join(childDir, readdirSync(childDir).find((f) => f.endsWith(".jsonl")) as string);
-    const later = new Date(Date.now() + 60_000);
-    utimesSync(childFile, later, later);
-
-    expect(SessionManager.continueRecent(cwd, sessionDir).getSessionFile()).toBe(parentFile);
-    expect((await SessionManager.list(cwd, sessionDir)).map((s) => s.path)).toEqual([parentFile]);
-  }, 60_000);
-
-  it("answers RPC get from the saved record for a lost agent nobody resumed", async () => {
-    const { cwd, sessionDir } = project();
-    const first = SessionManager.create(cwd, sessionDir);
-    let childStarted = false;
-    const run1 = await firstSessionEndingMidRun({
-      prompt: "start the audit",
-      cwd,
-      live: false,
-      isolateGlobals: false, // the shared home from project()
-      sessionManager: first,
-      respond: (context) => {
-        if (isSubagentContext(context)) {
-          childStarted = true;
-          return stillWorking();
-        }
-        return asText(context).includes("Agent ID")
-          ? fauxText("started")
-          : agentCall({ prompt: "audit the parser", description: "Audit the parser", run_in_background: true });
-      },
-    }, () => childStarted);
-    const id = /Agent ID: (\S+)/.exec(toolResultsNamed(run1.parentSession, "Agent").join("\n"))?.[1];
-
-    const bus = createEventBus();
-    const run2 = await runPrintMode({
-      prompt: "hello again",
-      cwd,
-      live: false,
-      isolateGlobals: false, // the shared home from project()
-      sessionManager: SessionManager.open(first.getSessionFile() as string, sessionDir),
-      eventBus: bus,
-      respond: () => fauxText("noted"),
-    });
-    runs.push(run2);
-
-    const reply = await rpc(bus, "subagents:rpc:get", { agentId: id });
-    expect(reply).toMatchObject({
-      success: true,
-      data: { agent: { id, status: "stopped", stopReason: "session_end", saved: true } },
-    });
-  }, 60_000);
 
   it("reports a lost workflow run, and resumeFromRunId replays its finished agent", async () => {
     const { cwd, sessionDir } = project();

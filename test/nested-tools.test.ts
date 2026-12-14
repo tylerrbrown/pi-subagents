@@ -14,10 +14,10 @@ let records: Map<string, any>;
 let spawn: ReturnType<typeof vi.fn>;
 let spawnAndWait: ReturnType<typeof vi.fn>;
 
-function writeAgent(name: string, extra = "") {
+function writeAgent(name: string, extra = "", description = name) {
   const dir = join(cwd, ".claude", "agents");
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, `${name}.md`), `---\ndescription: ${name}\ntools: read\n${extra}---\n${name}\n`);
+  writeFileSync(join(dir, `${name}.md`), `---\ndescription: ${description}\ntools: read\n${extra}---\n${name}\n`);
 }
 
 const MODELS = [

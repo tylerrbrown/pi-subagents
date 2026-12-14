@@ -15,10 +15,78 @@
  * session file stores does not depend on the code that draws it.
  */
 
-import { latestEntriesById, unnotifiedLatestEntries } from "../agent-record-entry.js";
 import type { WorkflowMeta } from "./meta.js";
 import type { WorkflowEntry, WorkflowRunStatus } from "./progress.js";
 import type { WorkflowTask } from "./task.js";
+
+/** The fields of a session entry these readers look at. */
+type SessionEntryLike = { type: string; customType?: string; data?: unknown; details?: unknown };
+
+/** `customType` of the notification messages this extension sends the model, the lost-work notice included. */
+const NOTIFICATION_MESSAGE_TYPE = "subagent-notification";
+
+/**
+ * The latest entry of `customType` for each key on the branch, in order of
+ * each key's first entry. A run appends a record when it starts and again
+ * when it settles, so only its last one counts.
+ */
+function latestEntriesById<T>(
+  entries: readonly SessionEntryLike[],
+  customType: string,
+  isData: (data: unknown) => data is T,
+  keyOf: (data: T) => string,
+): T[] {
+  const latest = new Map<string, T>();
+  for (const entry of entries) {
+    if (entry.type !== "custom" || entry.customType !== customType) continue;
+    if (!isData(entry.data)) continue;
+    latest.set(keyOf(entry.data), entry.data);
+  }
+  return [...latest.values()];
+}
+
+/**
+ * The ids a lost-work notice names: its own and, for a combined one, each of
+ * `others`. Other notifications name none: a completion notice saved after a
+ * later resume began is not about that run.
+ */
+function lostWorkIds(details: unknown): string[] {
+  if (typeof details !== "object" || details === null) return [];
+  const { id, others, lostWork } = details as { id?: unknown; others?: unknown; lostWork?: unknown };
+  if (lostWork !== true) return [];
+  const ids = typeof id === "string" ? [id] : [];
+  if (Array.isArray(others)) {
+    for (const other of others) if (typeof other?.id === "string") ids.push(other.id);
+  }
+  return ids;
+}
+
+/**
+ * The latest entry of `customType` for each key, like {@link latestEntriesById},
+ * leaving out each key a lost-work notice on the branch names after that
+ * entry. The notice is the record that the model was told: it is in the session
+ * only once it went out with a turn, so a notice pi dropped with the session
+ * leaves its key reported again.
+ */
+function unnotifiedLatestEntries<T>(
+  entries: readonly SessionEntryLike[],
+  customType: string,
+  isData: (data: unknown) => data is T,
+  keyOf: (data: T) => string,
+): T[] {
+  const latest = new Map<string, { data: T; notified: boolean }>();
+  for (const entry of entries) {
+    if (entry.type === "custom" && entry.customType === customType && isData(entry.data)) {
+      latest.set(keyOf(entry.data), { data: entry.data, notified: false });
+    } else if (entry.type === "custom_message" && entry.customType === NOTIFICATION_MESSAGE_TYPE) {
+      for (const id of lostWorkIds(entry.details)) {
+        const known = latest.get(id);
+        if (known) known.notified = true;
+      }
+    }
+  }
+  return [...latest.values()].filter((known) => !known.notified).map((known) => known.data);
+}
 
 /** `customType` of the session entry a flag-launched workflow renders through. */
 export const WORKFLOW_ENTRY_TYPE = "subagents:workflow";

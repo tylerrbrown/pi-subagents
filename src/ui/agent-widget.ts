@@ -12,6 +12,7 @@ import { getConfig } from "../agent-types.js";
 import { hasModelMismatch } from "../invocation-truth.js";
 import type { AgentInvocation, AgentRecord, SubagentType, WidgetMode } from "../types.js";
 import { getLifetimeCost, getLifetimeTotal, getSessionContextPercent, type SessionLike } from "../usage.js";
+import { formatElapsed } from "../workflow/progress.js";
 
 // ---- Constants ----
 
@@ -234,19 +235,9 @@ export function formatTurns(turnCount: number, maxTurns?: number | null): string
 
 /** `763.0s`: a duration in text the model reads. Screens use `formatElapsed`. */
 export function formatMs(ms: number): string {
-  if (ms >= 3_600_000) return `${(ms / 3_600_000).toFixed(1)}h`;
-  if (ms >= 60_000) return `${(ms / 60_000).toFixed(1)}m`;
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
-/** Coarse age of a past timestamp: `<1m`, `42m`, `5h`, `3d` (floored). */
-export function formatAge(timestamp: number, now = Date.now()): string {
-  const minutes = Math.floor((now - timestamp) / 60_000);
-  if (minutes < 1) return "<1m";
-  if (minutes < 60) return `${minutes}m`;
-  const hours = Math.floor(minutes / 60);
-  return hours < 24 ? `${hours}h` : `${Math.floor(hours / 24)}d`;
-}
 
 export type AgentMetricParts = {
   turns: string;
@@ -291,9 +282,9 @@ export function getAgentMetricParts(
         )
       : "",
     cost: showCost ? formatCost(getLifetimeCost(record.lifetimeUsage)) : "",
-    elapsedDuration: formatMs((record.completedAt ?? now) - record.startedAt),
+    elapsedDuration: formatElapsed((record.completedAt ?? now) - record.startedAt),
     idleDuration: record.status === "running"
-      ? formatMs(now - (record.lastProgressAt ?? record.startedAt))
+      ? formatElapsed(now - (record.lastProgressAt ?? record.startedAt))
       : "",
   };
 }

@@ -16,7 +16,6 @@
 
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import type { AgentRecord } from "../types.js";
-import { type AgentDetail, agentDetailFromMessages, displayText } from "../workflow/agent-detail.js";
 import { pauseWorkflowTask, resumeWorkflowTask, type WorkflowTask } from "../workflow/task.js";
 import { WorkflowDialog } from "./workflow-dialog.js";
 
@@ -50,35 +49,6 @@ export interface WorkflowMenuDeps {
  * hints from the actions it is handed, so the footer advertises exactly what
  * works — see `WorkflowDialogActions`.
  */
-function recordOutcome(record: AgentRecord): string | undefined {
-  if (record.structuredJson !== undefined) {
-    try {
-      return JSON.stringify(JSON.parse(record.structuredJson), null, 2);
-    } catch {
-      return displayText(record.structuredJson);
-    }
-  }
-  return record.result === undefined ? undefined : displayText(record.result);
-}
-
-/** Memoised transcript fold for the workflow inspector. Outcome is read every time. */
-export function createAgentDetailSource(getRecord: (id: string) => AgentRecord | undefined): (id: string) => AgentDetail | undefined {
-  const cache = new Map<string, { key: string; folded: AgentDetail; detail: AgentDetail }>();
-  return id => {
-    const record = getRecord(id);
-    const messages = record?.session?.messages;
-    if (record === undefined || messages === undefined) return undefined;
-    const key = `${messages.length}:${record.status}`;
-    const hit = cache.get(id);
-    const folded = hit?.key === key ? hit.folded : agentDetailFromMessages(messages);
-    const outcome = recordOutcome(record) ?? folded.outcome;
-    if (hit?.folded === folded && hit.detail.outcome === outcome) return hit.detail;
-    const detail: AgentDetail = { ...folded, ...(outcome !== undefined ? { outcome } : {}) };
-    cache.set(id, { key, folded, detail });
-    return detail;
-  };
-}
-
 export async function showWorkflowDialog(
   ctx: ExtensionCommandContext,
   task: WorkflowTask,

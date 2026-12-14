@@ -10,10 +10,10 @@
  * agents at once would otherwise serialize them all on the TUI's event loop.
  */
 import { randomUUID } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 /**
  * Project-wide switch for worktree isolation (`worktreeIsolation` in
  * subagents.json). Default `true` — unchanged behaviour.
@@ -30,6 +30,20 @@ export function setWorktreeIsolationEnabled(enabled) {
 }
 export function isWorktreeIsolationEnabled() {
     return worktreeIsolationEnabled;
+}
+/** Convert Git's slash-separated repo prefix to a contained host path. */
+function safeRepoSubdir(prefix) {
+    if (!prefix)
+        return "";
+    const hostPrefix = prefix.split("/").join(sep).replace(/[\\/]+$/, "");
+    const normalized = normalize(hostPrefix);
+    if (normalized === "."
+        || isAbsolute(normalized)
+        || normalized === ".."
+        || normalized.startsWith(`..${sep}`)) {
+        return normalized === "." ? "" : undefined;
+    }
+    return normalized;
 }
 /** True only when candidate is root itself or one of its descendants. */
 export function isPathContained(root, candidate) {
@@ -63,15 +77,17 @@ export async function createWorktree(pi, cwd, agentId) {
     try {
         await git(pi, cwd, ["rev-parse", "--is-inside-work-tree"], 5000);
         baseSha = await git(pi, cwd, ["rev-parse", "HEAD"], 5000);
-        // Where cwd sits inside the repo ("" at the root): the agent must work at
-        // the same subdirectory inside the copy, or a monorepo-package cwd would
-        // silently widen to the whole repo. realpath both sides — git emits
-        // resolved paths while cwd may arrive through a symlink (macOS /tmp) or,
-        // on Windows, as an 8.3 short name (C:\Users\RUNNER~1). Only the native
-        // realpath expands those; the JS one keeps them, and relative() then
-        // climbs out of the worktree back into the original checkout.
-        const topLevel = await git(pi, cwd, ["rev-parse", "--show-toplevel"], 5000);
-        subdir = relative(realpathSync.native(topLevel), realpathSync.native(cwd));
+        // Ask Git for the repo-relative cwd directly. Comparing --show-toplevel
+        // with cwd is unsafe on Windows when one spelling is long and the other is
+        // 8.3-short (and has similar alias issues with symlinks). Git computes the
+        // prefix in one namespace; validation below still fails closed if it ever
+        // returns an absolute or traversing value.
+        await git(pi, cwd, ["rev-parse", "--show-toplevel"], 5000);
+        const prefix = await git(pi, cwd, ["rev-parse", "--show-prefix"], 5000);
+        const safeSubdir = safeRepoSubdir(prefix);
+        if (safeSubdir === undefined)
+            throw new Error("Git worktree prefix escapes the repository");
+        subdir = safeSubdir;
     }
     catch {
         return undefined;

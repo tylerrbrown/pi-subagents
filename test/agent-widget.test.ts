@@ -42,15 +42,12 @@ describe("formatSessionTokens", () => {
   });
 });
 
+// Text the model reads: seconds with a decimal at any length. Screens use formatElapsed.
 describe("formatMs", () => {
-  it("uses seconds only below one minute", () => {
+  it("keeps seconds with a decimal at any length", () => {
     expect(formatMs(1_800)).toBe("1.8s");
-    expect(formatMs(59_950)).toBe("60.0s");
-  });
-
-  it("uses minutes and hours for longer durations", () => {
-    expect(formatMs(110_500)).toBe("1.8m");
-    expect(formatMs(4_320_000)).toBe("1.2h");
+    expect(formatMs(110_500)).toBe("110.5s");
+    expect(formatMs(4_320_000)).toBe("4320.0s");
   });
 });
 
@@ -183,8 +180,8 @@ describe("AgentWidget", () => {
       widget.update();
       const output = factory({ terminal: { columns: 200 }, requestRender: () => {} }, theme).render().join("\n");
 
-      expect(output).toContain("10.0s elapsed");
-      expect(output).toContain("idle 3.0s");
+      expect(output).toContain("10s elapsed");
+      expect(output).toContain("idle 3s");
     } finally {
       vi.useRealTimers();
     }

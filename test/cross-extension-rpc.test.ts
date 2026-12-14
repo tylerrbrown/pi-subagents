@@ -299,16 +299,6 @@ describe("cross-extension RPC", () => {
       await vi.waitFor(() => expect(reply).toHaveBeenCalled());
       expect(reply).toHaveBeenCalledWith({ success: true, data: { settled: true } });
       expect(manager.abort).toHaveBeenCalledWith("agent-42");
-      expect(manager.waitForSettled).toHaveBeenCalledWith("agent-42", STOP_SETTLE_TIMEOUT_MS);
-      expect(reply).not.toHaveBeenCalled();
-
-      settle(false);
-      await vi.waitFor(() => expect(reply).toHaveBeenCalled());
-      expect(reply).toHaveBeenCalledWith({ success: true, data: { settled: false } });
-    });
-
-    it("waits less than the 10 s pi-tasks gives the stop reply", () => {
-      expect(STOP_SETTLE_TIMEOUT_MS).toBeLessThan(10_000);
     });
 
     it("stops an RPC spawn while worktree startup is pending and reports no success receipt", async () => {
@@ -573,119 +563,6 @@ describe("cross-extension RPC", () => {
 
       await vi.waitFor(() => expect(reply).toHaveBeenCalled());
       expect(reply).toHaveBeenCalledWith({ success: false, error: "Agent not found" });
-    });
-
-    it("list returns every record the manager holds, in any status", async () => {
-      (manager.listAgents as ReturnType<typeof vi.fn>).mockReturnValue([
-        record({ id: "a1", status: "running", completedAt: undefined }),
-        record({ id: "a2", parentAgentId: "a1", depth: 2 }),
-      ]);
-      registerRpcHandlers(deps);
-      const reply = vi.fn();
-      events.on("subagents:rpc:list:reply:req-l1", reply);
-      events.emit("subagents:rpc:list", { requestId: "req-l1" });
-
-      await vi.waitFor(() => expect(reply).toHaveBeenCalled());
-      const agents = reply.mock.calls[0][0].data.agents;
-      expect(agents.map((a: any) => [a.id, a.status, a.parentAgentId])).toEqual([["a1", "running", undefined], ["a2", "completed", "a1"]]);
-    });
-
-    // `settling` qualifies a terminal status; on a running agent it would only
-    // restate `status`, so it is left off.
-    it("marks a terminal agent whose tree is still running as settling, and only that one", async () => {
-      (manager.listAgents as ReturnType<typeof vi.fn>).mockReturnValue([
-        record({ id: "a1", status: "running", completedAt: undefined }),
-        record({ id: "a2", status: "stopped" }),
-        record({ id: "a3", status: "stopped" }),
-      ]);
-      (manager.isSettling as ReturnType<typeof vi.fn>).mockImplementation((id: string) => id !== "a3");
-      registerRpcHandlers(deps);
-      const reply = vi.fn();
-      events.on("subagents:rpc:list:reply:req-l2", reply);
-      events.emit("subagents:rpc:list", { requestId: "req-l2" });
-
-      await vi.waitFor(() => expect(reply).toHaveBeenCalled());
-      const agents = reply.mock.calls[0][0].data.agents;
-      expect(agents.map((a: any) => [a.id, a.settling])).toEqual([["a1", undefined], ["a2", true], ["a3", undefined]]);
-      expect(agents[2]).not.toHaveProperty("settling");
-    });
-
-    it("unsub stops responding to get and list", async () => {
-      const { unsubGet, unsubList } = registerRpcHandlers(deps);
-      unsubGet();
-      unsubList();
-
-      const reply = vi.fn();
-      events.on("subagents:rpc:get:reply:req-g4", reply);
-      events.on("subagents:rpc:list:reply:req-l2", reply);
-      events.emit("subagents:rpc:get", { requestId: "req-g4", agentId: "agent-42" });
-      events.emit("subagents:rpc:list", { requestId: "req-l2" });
-
-      await new Promise((r) => setTimeout(r, 20));
-      expect(reply).not.toHaveBeenCalled();
-    });
-  });
-
-  // --- get / list ---
-
-  describe("get and list RPCs", () => {
-    const record = (over: Record<string, unknown>) => ({
-      id: "agent-42", type: "Explore", description: "audit", status: "completed", toolUses: 2,
-      startedAt: 1000, completedAt: 3000, result: "done", abortController: new AbortController(),
-      lifetimeUsage: { input: 0, output: 0, cacheWrite: 0 }, ownUsage: { input: 0, output: 0, cacheWrite: 0 },
-      compactionCount: 0, ...over,
-    });
-
-    it("get returns the agent's public fields, never the live record", async () => {
-      (manager.getRecord as ReturnType<typeof vi.fn>).mockReturnValue(record({ structuredJson: '{"ok":true}' }));
-      registerRpcHandlers(deps);
-      const reply = vi.fn();
-      events.on("subagents:rpc:get:reply:req-g1", reply);
-      events.emit("subagents:rpc:get", { requestId: "req-g1", agentId: "agent-42" });
-
-      await vi.waitFor(() => expect(reply).toHaveBeenCalled());
-      const agent = reply.mock.calls[0][0].data.agent;
-      expect(agent).toMatchObject({ id: "agent-42", status: "completed", durationMs: 2000, result: "done", structuredJson: '{"ok":true}' });
-      expect(agent).not.toHaveProperty("abortController");
-      expect(manager.getRecord).toHaveBeenCalledWith("agent-42");
-    });
-
-    // A read is harmless, so it does not take stop's ownership guard: an owned
-    // agent comes back with the owner field that says whose it is.
-    it("get answers for a workflow's agent", async () => {
-      (manager.getRecord as ReturnType<typeof vi.fn>).mockReturnValue(record({ workflowId: "wf-1" }));
-      registerRpcHandlers(deps);
-      const reply = vi.fn();
-      events.on("subagents:rpc:get:reply:req-g2", reply);
-      events.emit("subagents:rpc:get", { requestId: "req-g2", agentId: "agent-42" });
-
-      await vi.waitFor(() => expect(reply).toHaveBeenCalled());
-      expect(reply.mock.calls[0][0]).toEqual({ success: true, data: { agent: expect.objectContaining({ workflowId: "wf-1" }) } });
-    });
-
-    it("get returns error when the agent is unknown", async () => {
-      (manager.getRecord as ReturnType<typeof vi.fn>).mockReturnValue(undefined);
-      registerRpcHandlers(deps);
-      const reply = vi.fn();
-      events.on("subagents:rpc:get:reply:req-g3", reply);
-      events.emit("subagents:rpc:get", { requestId: "req-g3", agentId: "gone" });
-
-      await vi.waitFor(() => expect(reply).toHaveBeenCalled());
-      expect(reply).toHaveBeenCalledWith({ success: false, error: "Agent not found" });
-    });
-
-    it("get answers from the saved record once the agent is no longer in memory", async () => {
-      (manager.getRecord as ReturnType<typeof vi.fn>).mockReturnValue(undefined);
-      const saved = { id: "gone", status: "stopped", stopReason: "session_end", saved: true };
-      (manager.getSaved as ReturnType<typeof vi.fn>).mockReturnValue(saved);
-      registerRpcHandlers(deps);
-      const reply = vi.fn();
-      events.on("subagents:rpc:get:reply:req-g4", reply);
-      events.emit("subagents:rpc:get", { requestId: "req-g4", agentId: "gone" });
-
-      await vi.waitFor(() => expect(reply).toHaveBeenCalled());
-      expect(reply).toHaveBeenCalledWith({ success: true, data: { agent: saved } });
-      expect(manager.getSaved).toHaveBeenCalledWith("gone");
     });
 
     it("list returns every record the manager holds, in any status", async () => {

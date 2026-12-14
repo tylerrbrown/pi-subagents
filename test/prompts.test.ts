@@ -522,9 +522,10 @@ describe("inheritableParentPrompt", () => {
     expect(inheritableParentPrompt(rendered, "/work")).toBe(`${preamble}\n\n<extension_instructions>\nX\n</extension_instructions>`);
   });
 
+  // The fork keeps appended extension policy after cwd; see the case above.
   it("drops the skills and model sections pi >= 1.9.1 renders before cwd (#496)", () => {
     const rendered = `${preamble}\n\n${skills}\n\n${model}\n\n<cwd>\n/work\n</cwd>\n\n${ext}`;
-    expect(inheritableParentPrompt(rendered, "/work")).toBe(preamble);
+    expect(inheritableParentPrompt(rendered, "/work")).toBe(`${preamble}\n\n${ext}`);
   });
 
   it("drops the model section when there are no skills", () => {

@@ -19,7 +19,6 @@ import { statSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { Model } from "@earendil-works/pi-ai";
 import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { AgentRecordEntryData } from "./agent-record-entry.js";
 import { resumeAgent, runAgent, type ToolActivity } from "./agent-runner.js";
 import { getAgentConfig } from "./agent-types.js";
 import { type ContextGuardState, resolveContextThresholds } from "./context-guard.js";
@@ -214,9 +213,11 @@ export interface SpawnOptions extends AgentCapabilityAdditions {
    *
    * Internal capability, like `resumeSessionFile`: a forged handle would
    * duplicate a live agent's name and make `resolveMention` ambiguous, so
-   * `spawnTopLevel` strips it from anything a caller sends.
+   * `spawnTopLevel` strips it from anything a caller sends. `id` keeps the
+   * evicted agent's id too, so one conversation keeps one id, as
+   * `Agent({ resume })` does.
    */
-  reclaim?: { handle: string; alias?: string };
+  reclaim?: { id?: string; handle: string; alias?: string };
   model?: Model<any>;
   /** Raw model spelling retained by RPC before resolving its Model object. */
   requestedModel?: string;
@@ -920,7 +921,11 @@ export class AgentManager {
     // Snapshot caller-owned data before queued/asynchronous startup.
     options = { ...options, work, recovery };
 
-    const id = randomUUID().slice(0, 17);
+    // A reclaimed id must not be live: the new record would replace that one.
+    if (options.reclaim?.id !== undefined && this.agents.has(options.reclaim.id)) {
+      throw new Error(`Agent ${options.reclaim.id} is still in memory, so it cannot be reopened from its saved session.`);
+    }
+    const id = options.reclaim?.id ?? randomUUID().slice(0, 17);
     const abortController = new AbortController();
     const taken = this.takenHandles();
     let handle: string | undefined;
@@ -2403,46 +2408,6 @@ export class AgentManager {
   }
 
   /**
-   * Re-learn the names this session's saved agents held, from their
-   * `subagents:record` entries. Tombstones live in memory, so a reload or a
-   * restart starts without them, and `clearCompleted` drops them at every
-   * session boundary; this runs right after it, on the session now open. So
-   * `@explore` reaches the agent this session called that, its names stay
-   * reserved, and a reload changes neither. Claude Code likewise rebuilds its
-   * agent-name registry from the transcript when a session is resumed.
-   *
-   * An agent live in this process keeps its record instead. One without a
-   * handle or a session file has nothing to be reached by or to reopen. When
-   * two agents held the same name, the newer one keeps it.
-   */
-  restoreTombstones(entries: readonly AgentRecordEntryData[]): void {
-    const restorable = entries
-      .filter((entry) => entry.handle !== undefined && entry.sessionFile !== undefined && !this.agents.has(entry.id))
-      .map((entry) => ({ entry, at: entry.completedAt ?? entry.startedAt }))
-      .sort((a, b) => a.at - b.at);
-    for (const { entry, at } of restorable) {
-      const handle = entry.handle as string;
-      this.tombstones.set(handle, {
-        handle,
-        alias: entry.alias,
-        id: entry.id,
-        type: entry.type,
-        description: entry.description,
-        sessionFile: entry.sessionFile as string,
-        completedAt: at,
-        status: entry.status,
-        stopReason: entry.stopReason,
-        result: entry.result,
-        error: entry.error,
-        toolUses: 0,
-        startedAt: entry.startedAt,
-        worktreeLost: entry.worktreeLost,
-      });
-    }
-    this.capTombstones();
-  }
-
-  /**
    * Bound the memory a long session can accumulate. Oldest first, since the
    * agent someone still wants to reach is the one they used most recently.
    */
@@ -2500,8 +2465,7 @@ export class AgentManager {
     // results the LLM has yet to read — it does not make the sweep partial in
     // the sense that matters here. A new session means new handles, or
     // `@explore` would silently reach an agent the user never started. Claude
-    // Code resets its registry on `/clear` for the same reason. The session
-    // now open gets its own agents' names back from `restoreTombstones`.
+    // Code resets its registry on `/clear` for the same reason.
     this.tombstones.clear();
   }
 

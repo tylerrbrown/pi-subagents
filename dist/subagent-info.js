@@ -1,18 +1,3 @@
-/**
- * subagent-info.ts — The one agent shape other extensions read off `pi.events`.
- *
- * Every `subagents:*` lifecycle event carries it, plus whatever that event
- * adds of its own. It is a public contract, so it is built from a whitelist:
- * a field reaches listeners only by being named here, never because it was
- * added to `AgentRecord`. Documented in docs/rpc.md.
- *
- * Two rules keep the events one shape. A payload is flat: these fields, with
- * the event's own spread beside them, because existing listeners read
- * `payload.id`. And an event's own field never reuses a name from here, or a
- * listener reading it off any `subagents:*` event gets two meanings.
- * (`subagents:usage`'s per-message `usage` predates this rule.)
- */
-import { savedEntryAsNow } from "./agent-record-entry.js";
 import { getLifetimeTotal, toReportedUsage } from "./usage.js";
 /**
  * Build a record's `SubagentInfo`. A key whose value is unknown is omitted,
@@ -50,30 +35,6 @@ export function toSubagentInfo(record, now = Date.now()) {
         ...(total > 0 ? { tokens: { input: u.input, output: u.output, total } } : {}),
         ...(usage !== undefined ? { usage } : {}),
         ...(ownUsage !== undefined ? { ownUsage } : {}),
-    };
-}
-/**
- * A saved `subagents:record` entry as `SubagentInfo`. A lost agent reads as
- * stopped by the session ending ({@link savedEntryAsNow}), as
- * `get_subagent_result` reports it.
- */
-export function savedSubagentInfo(saved) {
-    const entry = savedEntryAsNow(saved);
-    return {
-        id: entry.id,
-        type: entry.type,
-        description: entry.description,
-        status: entry.status,
-        depth: 1,
-        startedAt: entry.startedAt,
-        ...(entry.completedAt !== undefined ? { completedAt: entry.completedAt } : {}),
-        durationMs: entry.completedAt !== undefined ? entry.completedAt - entry.startedAt : 0,
-        toolUses: 0,
-        ...(entry.result !== undefined ? { result: entry.result } : {}),
-        ...(entry.error !== undefined ? { error: entry.error } : {}),
-        ...(entry.sessionFile !== undefined ? { sessionFile: entry.sessionFile } : {}),
-        ...(entry.stopReason !== undefined ? { stopReason: entry.stopReason } : {}),
-        saved: true,
     };
 }
 /**

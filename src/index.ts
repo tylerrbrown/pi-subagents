@@ -13,13 +13,12 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { defineTool, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir, getSettingsListTheme } from "@earendil-works/pi-coding-agent";
+import { type BeforeAgentStartEventResult, defineTool, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir, getSettingsListTheme } from "@earendil-works/pi-coding-agent";
 import { Container, isKeyRelease, Key, matchesKey, type ScrollViewScrollbar, type SettingItem, SettingsList, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { abortable } from "./abortable.js";
 import { hasAgentBadge, renderAgentName } from "./agent-color.js";
 import { AgentManager, isTopLevelAgent } from "./agent-manager.js";
-import { type AgentRecordEntryData, } from "./agent-record-entry.js";
 import { getAgentConversation, getDefaultContextThresholds, getDefaultMaxTurns, getDefaultRunDeadlineMs, getGraceTurns, getRememberAgents, getSessionLayout, normalizeMaxTurns, resolveEffectiveContextThresholds, resolveEffectiveMaxTurns, SUBAGENT_TOOL_NAMES, setDefaultContextThresholds, setDefaultMaxTurns, setDefaultRunDeadlineMs, setGraceTurns, setRememberAgents, setSessionLayout, steerAgent } from "./agent-runner.js";
 import { rowDescription, sourceIndicator, sourceLegend } from "./agent-source-badge.js";
 import { BUILTIN_TOOL_NAMES, getAgentConfig, getAllTypes, getAvailableTypes, getConfig, getFallbackSubagent, getModelLabelFromConfig, isDefaultsDisabled, NO_FALLBACK, registerAgents, resolveEnabledType, resolveSpawnType, resolveType, setDefaultsDisabled, setFallbackSubagent } from "./agent-types.js";
@@ -45,7 +44,7 @@ import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
 import { applyAndEmitLoaded, loadSettings, type SubagentsSettings, saveAndEmitChanged, type ToolDescriptionMode } from "./settings.js";
 import { getFailureNote, getForegroundOutcomeNote, getStatusNote, partialOutputSuffix } from "./status-note.js";
 import { toPublicAgentInfo, } from "./subagent-info.js";
-import { type AgentCapabilityAdditions, type AgentConfig, type AgentInvocation, type AgentMentionMode, type AgentRecord, type AgentTombstone, type CacheRetentionSetting, type JoinMode, type NotificationDetails, type StopReason, type SubagentType, type ThinkingLevel, type ViewerMarkdownMode, type WidgetMode } from "./types.js";
+import { type AgentCapabilityAdditions, type AgentConfig, type AgentInvocation, type AgentMentionMode, type AgentRecord, type AgentTombstone, type CacheRetentionSetting, type JoinMode, type NotificationDetails, type SessionLayout, type StopReason, type SubagentType, type ThinkingLevel, type ViewerMarkdownMode, type WidgetMode } from "./types.js";
 import { createMentionProvider, mentionRoster, type TypeInfo } from "./ui/agent-mention.js";
 import {
   type AgentActivity,
@@ -75,14 +74,14 @@ import { getLifetimeCost, getLifetimeTotal, getSessionContextPercent, type Lifet
 import { beginBlockingWait, endBlockingWait, getWaitCeilingMs, noteWaitOutcome, PARALLEL_JOIN_REFUSAL, resetBlockingWaits, setWaitCeilingMs, shouldRefuseRepeatJoin, waitWithCeiling } from "./wait-ceiling.js";
 import { retainedWorkSnapshots, validateWorkBinding, type WorkBinding, WorkBindingSchema } from "./work-lifecycle.js";
 import { decideWorkflowCollision, FOREIGN_WORKFLOW_TOOL_NAMES } from "./workflow/collisions.js";
-import { latestWorkflowRunEntries, WORKFLOW_ENTRY_TYPE, WORKFLOW_RUN_ENTRY_TYPE, type WorkflowEntryData, type WorkflowRunEntryData, workflowEntryData, workflowRunEntryData } from "./workflow/entry.js";
+import { findLostWorkflowRuns, latestWorkflowRunEntries, WORKFLOW_ENTRY_TYPE, WORKFLOW_RUN_ENTRY_TYPE, type WorkflowEntryData, type WorkflowRunEntryData, workflowEntryData, workflowRunEntryData } from "./workflow/entry.js";
 import { createWorkflowHost } from "./workflow/host.js";
 import { appendJournal, readJournal, type WorkflowJournalEntry } from "./workflow/journal.js";
 import { extractMeta, type WorkflowMeta, workflowCallName } from "./workflow/meta.js";
 import { elapsedMs, formatElapsed } from "./workflow/progress.js";
 import { runWorkflow } from "./workflow/runtime.js";
 import { resolveWorkflowScript } from "./workflow/saved.js";
-import { completeWorkflowTask, createWorkflowTask, failWorkflowTask, formatWorkflowNotification, resolveResumeTarget, updateWorkflowProgressBatch, type WorkflowTask, workflowResultText, workflowRunId } from "./workflow/task.js";
+import { completeWorkflowTask, createWorkflowTask, failWorkflowTask, formatWorkflowNotification, resolveResumeTarget, savedRunResumable, updateWorkflowProgressBatch, type WorkflowTask, workflowResultText, workflowRunId } from "./workflow/task.js";
 import { fullWorkflowToolDescription } from "./workflow/tool-description.js";
 import { savedWorkflowDetail, toWorkflowDetail, toWorkflowInfo, workflowArgs, workflowResult } from "./workflow-info.js";
 import { isWorktreeIsolationEnabled, setWorktreeIsolationEnabled } from "./worktree.js";
@@ -121,8 +120,8 @@ export function renderRunningAgentStatus(
 /** How long a foreground `Agent` call runs before its row offers ctrl+b. */
 const BACKGROUND_HINT_DELAY_MS = 2000;
 
-/** Above this many lost agents, one summary replaces the per-agent notices (Claude Code's cap). */
-const _LOST_AGENT_NOTICE_LIMIT = 20;
+/** Above this many lost workflow runs, one summary replaces the per-run notices (Claude Code's cap). */
+const LOST_WORKFLOW_NOTICE_LIMIT = 20;
 
 /** Format an agent's lifetime token total, or "" when zero. */
 function formatLifetimeTokens(o: { lifetimeUsage: LifetimeUsage }): string {
@@ -298,21 +297,6 @@ function buildDetails(
     contextAborted: record.contextAborted,
     contextSteered: record.contextSteered,
     ...overrides,
-  };
-}
-
-/** AgentDetails for a run answered from its saved record, which keeps no usage stats. */
-function _savedRecordDetails(saved: AgentRecordEntryData): AgentDetails {
-  return {
-    displayName: getDisplayName(saved.type),
-    description: saved.description,
-    subagentType: saved.type,
-    toolUses: 0,
-    tokens: "",
-    durationMs: (saved.completedAt ?? saved.startedAt) - saved.startedAt,
-    status: saved.status,
-    agentId: saved.id,
-    error: saved.error,
   };
 }
 
@@ -1363,7 +1347,8 @@ export default function (pi: ExtensionAPI) {
           work: entry.work,
           cwd: entry.cwd,
           invocationId: randomUUID(),
-          reclaim: { handle: entry.handle, alias: entry.alias },
+          // The same id, as `Agent({ resume })` keeps it: one conversation, one id.
+          reclaim: { id: entry.id, handle: entry.handle, alias: entry.alias },
           resumeSessionFile: entry.sessionFile,
           contextGuardState: entry.contextGuard,
           isBackground: true,
@@ -1549,7 +1534,12 @@ export default function (pi: ExtensionAPI) {
         delete (globalThis as any)[MANAGER_KEY];
       }
       scheduler.stop();
-      for (const task of workflowTasks.values()) task.abortController.abort();
+      for (const task of workflowTasks.values()) {
+        // Marked so a run's settle record that does reach the session reads as
+        // lost, not as a user's kill: the next session reports it.
+        task.stopReason = "session_end";
+        task.abortController.abort();
+      }
       workflowTasks.clear();
       workflowRuns.clear();
       manager.abortAll("shutdown");
@@ -3350,6 +3340,85 @@ Terse command-style prompts produce shallow, generic work.
     } catch { /* stale `pi` after a session replacement */ }
   }
 
+  /**
+   * The notice telling the model about workflow runs the previous session lost,
+   * as Claude Code does when a session is resumed: one `stopped` task
+   * notification each, or one summary above {@link LOST_WORKFLOW_NOTICE_LIMIT}.
+   * `before_agent_start` sends it with the next user turn rather than waking the
+   * session. Once in the session, the notice itself keeps a later session quiet
+   * (`unnotifiedLatestEntries`). Nothing is resumed here: the notice says how.
+   *
+   * Workflow runs only. The fork's `subagents:record` entries use its own
+   * versioned ledger shape, not upstream's, so this notice does not read them
+   * and lost background agents are not reported.
+   */
+  const lostWorkflowNotice = (ctx: ExtensionContext): BeforeAgentStartEventResult | undefined => {
+    // With workflows off there is no SubagentWorkflow to resume with. The runs
+    // get no notice, so they are reported once workflows are back on.
+    if (!isWorkflowsEnabled()) return undefined;
+    const lostRuns = findLostWorkflowRuns(ctx.sessionManager.getBranch(), (runId) => workflowTasks.has(runId));
+    if (lostRuns.length === 0) return undefined;
+    const stopped = getStatusLabel("stopped");
+    const items = lostRuns.map((entry) => {
+      const resumable = savedRunResumable(entry);
+      const summary = `Background workflow "${entry.name}" (run ${entry.runId}) didn't finish before the previous session ended`;
+      const note = !resumable.ok
+        ? `It was running when the previous session ended and did not complete. It cannot be resumed — ${resumable.reason}.`
+        : resumable.replayable
+          ? "No completion record was found for it in the previous session. It may have been stopped, or it may have been running when the previous session ended. To pick up where it left off, call SubagentWorkflow with `resumeFromRunId` set to its run id and the same args, if it had any; agent() calls return cached results up to the first one that failed, no longer matches or never started."
+          : "It was running when the previous session ended and did not complete. Nothing of it can be replayed — no agent() call had finished, or its journal is gone — so running it again starts over.";
+      const headline = !resumable.ok
+        ? `lost when the previous session ended — cannot be resumed: ${resumable.reason}`
+        : resumable.replayable
+          ? "lost when the previous session ended — resume with resumeFromRunId"
+          : "lost when the previous session ended — nothing to replay";
+      const details: NotificationDetails = {
+        id: entry.runId,
+        description: `Workflow ${entry.name}`,
+        status: "stopped",
+        toolUses: 0,
+        turnCount: 0,
+        totalTokens: 0,
+        durationMs: 0,
+        // The row's collapsed preview is its first line, so that line says what
+        // the user needs at a glance: can it be resumed.
+        resultPreview: `${headline}\n${summary}. ${note}`,
+        lostWork: true,
+      };
+      const xml = [
+        "<task-notification>",
+        `<task-id>${entry.runId}</task-id>`,
+        `<status>${stopped}</status>`,
+        `<summary>${escapeXml(summary)}</summary>`,
+        `<note>${escapeXml(note)}</note>`,
+        "</task-notification>",
+      ].join("\n");
+      return { id: entry.runId, name: entry.name, xml, details };
+    });
+    const content = items.length <= LOST_WORKFLOW_NOTICE_LIMIT
+      ? items.map((item) => item.xml).join("\n\n")
+      : [
+        "<task-notification>",
+        `<status>${stopped}</status>`,
+        `<summary>${items.length} background workflows didn't finish before the previous session ended</summary>`,
+        "<note>No completion record was found for them in the previous session. They may have been stopped, or they may have been running when the previous session ended. To resume one, call SubagentWorkflow with `resumeFromRunId` set to its run id and the same args, if it had any.</note>",
+        "<workflows>",
+        ...items.map((item) => `${item.id}: ${escapeXml(item.name)}`),
+        "</workflows>",
+        "</task-notification>",
+      ].join("\n");
+    // `others` names every further id, so the notice in the session accounts
+    // for all of them, the summary above the cap included.
+    const [first, ...others] = items.map((item) => item.details);
+    const details: NotificationDetails = { ...first, ...(others.length > 0 && { others }) };
+    return { message: { customType: "subagent-notification", content, display: true, details } };
+  };
+
+  // Built at each user prompt, not at session_start: a notice waiting in pi's
+  // queue would outlive a reload yet be dropped by a quit. Once it is in the
+  // session the next prompt finds nothing left to report.
+  pi.on("before_agent_start", (_event, ctx) => lostWorkflowNotice(ctx));
+
   function notifyWorkflowFinished(task: WorkflowTask) {
     redrawWorkflowSurfaces();
     const result = workflowResultText(task);
@@ -3529,7 +3598,10 @@ Terse command-style prompts produce shallow, generic work.
 
       // Background, like Claude Code: the id comes back now and the run keeps
       // going without the tool call.
-      trackWorkflowRun(runWorkflowTask(ctx, task).then(() => notifyWorkflowFinished(task)));
+      trackWorkflowRun(runWorkflowTask(ctx, task).then(() => {
+        saveWorkflowRun(task);
+        notifyWorkflowFinished(task);
+      }));
 
       return {
         content: [{
@@ -3846,7 +3918,10 @@ Terse command-style prompts produce shallow, generic work.
         output += `\n\n--- Delivery Audit ---\nWake claimed: ${claimedNotificationIds.has(record.id) ? "yes" : "no"}\nConsumed: ${terminal ? "yes" : "no"}`;
       }
 
-      const result = textResult(output);
+      // `details` carries the id and status for hosts that track agents from tool
+      // results: reading the result cancels the completion notification, which
+      // was otherwise their only sign that the agent finished.
+      const result = textResult(output, buildDetails({ displayName, description: record.description, subagentType: record.type }, record));
       // Build the complete result first. The synchronous appends are the final
       // operations before return, so failures reject without acknowledging data
       // the caller never received.
@@ -4085,7 +4160,8 @@ Terse command-style prompts produce shallow, generic work.
     // string match would open whichever came first.
     const record = await selectItem(ctx.ui, "Running agents", agents, a => {
       const dn = getDisplayName(a.type);
-      const dur = formatDuration(a.startedAt, a.completedAt);
+      // No "(running)" suffix: the row already names the status.
+      const dur = formatElapsed((a.completedAt ?? Date.now()) - a.startedAt);
       return `${dn} (${a.description}) · ${a.toolUses} tools · ${a.status} · ${dur}`;
     });
     if (!record) return;
@@ -4464,9 +4540,16 @@ Definitions are read-only in /agents.`,
         {
           id: "rememberAgents",
           label: "Remember agents",
-          description: "Persist subagent sessions so `@handle` can resume one long after it finished (they also appear in /resume)",
+          description: "Persist subagent sessions so `@handle` can resume one long after it finished",
           currentValue: getRememberAgents() ? "on" : "off",
           values: ["on", "off"],
+        },
+        {
+          id: "sessionLayout",
+          label: "Subagent session layout",
+          description: "per-parent: saved in a folder named after this session, out of /resume and --continue; flat: pi's own session folder, listed in /resume",
+          currentValue: getSessionLayout(),
+          values: ["per-parent", "flat"],
         },
         {
           id: "cacheRetention",
@@ -4694,6 +4777,9 @@ Definitions are read-only in /agents.`,
         const enabled = value === "on";
         setRememberAgents(enabled);
         notifyApplied(ctx, `Remember agents ${enabled ? "enabled" : "disabled"}`);
+      } else if (id === "sessionLayout") {
+        setSessionLayout(value as SessionLayout);
+        notifyApplied(ctx, `Subagent session layout set to ${value}`);
       } else if (id === "cacheRetention") {
         setCacheRetention(value as CacheRetentionSetting);
         notifyApplied(ctx, `Prompt cache retention set to ${value}`);

@@ -174,22 +174,6 @@ Scalar.`);
     expect(result.get("cache-bogus")!.cacheRetention).toBeUndefined();
   });
 
-  it("parses cache_retention: none, short and long; drops inherit and anything else", () => {
-    for (const v of ["none", "short", "long"]) {
-      writeAgent(`cache-${v}`, `---\ncache_retention: ${v}\n---\n\nPrompt.`);
-    }
-    writeAgent("cache-inherit", "---\ncache_retention: inherit\n---\n\nPrompt.");
-    writeAgent("cache-bogus", "---\ncache_retention: 1h\n---\n\nPrompt.");
-
-    const result = loadCustomAgents(tmpDir);
-
-    expect(result.get("cache-none")!.cacheRetention).toBe("none");
-    expect(result.get("cache-short")!.cacheRetention).toBe("short");
-    expect(result.get("cache-long")!.cacheRetention).toBe("long");
-    expect(result.get("cache-inherit")!.cacheRetention).toBeUndefined();
-    expect(result.get("cache-bogus")!.cacheRetention).toBeUndefined();
-  });
-
   it("uses sensible defaults when frontmatter is empty", () => {
     writeAgent("minimal", `---
 ---
@@ -1107,103 +1091,6 @@ Good body.`);
     } finally {
       warn.mockRestore();
     }
-  });
-
-  it("honors PI_CODING_AGENT_DIR for global custom agent discovery", () => {
-    const altAgentDir = mkdtempSync(join(tmpdir(), "pi-alt-agent-"));
-    const originalEnv = process.env.PI_CODING_AGENT_DIR;
-    process.env.PI_CODING_AGENT_DIR = altAgentDir;
-    try {
-      const globalAgentsDir = join(altAgentDir, "agents");
-      mkdirSync(globalAgentsDir, { recursive: true });
-      writeFileSync(
-        join(globalAgentsDir, "via-env.md"),
-        "---\ndescription: Discovered via env var\n---\n\nTest body.",
-      );
-
-      const result = loadCustomAgents(tmpDir);
-
-      // Agent is found at $PI_CODING_AGENT_DIR/agents, not at $HOME/.pi/agent/agents
-      expect(result.has("via-env")).toBe(true);
-      expect(result.get("via-env")!.description).toBe("Discovered via env var");
-    } finally {
-      if (originalEnv == null) delete process.env.PI_CODING_AGENT_DIR;
-      else process.env.PI_CODING_AGENT_DIR = originalEnv;
-      rmSync(altAgentDir, { recursive: true, force: true });
-    }
-  });
-
-  // Claude Code agent files name tools in PascalCase (`Read`, `Glob`), list MCP
-  // tools as bare `mcp__<server>__<tool>`, and deny with `disallowedTools`. Read
-  // literally, such a file got no built-in tools and an ignored denylist (#396).
-  describe("Claude Code tool names", () => {
-    it("maps built-in names case-insensitively and Glob/MultiEdit to their pi names", () => {
-      writeAgent("cc", `---
-tools: Read, Grep, glob, LS, Bash, Edit, MultiEdit, Write, WebFetch
----
-Prompt.`);
-      const agent = loadCustomAgents(tmpDir).get("cc")!;
-      // WebFetch has no pi built-in: it passes through so runAgent still warns about it.
-      expect(agent.builtinToolNames).toEqual(["read", "grep", "find", "ls", "bash", "edit", "write", "WebFetch"]);
-      expect(agent.mcpToolPatterns).toBeUndefined();
-    });
-
-    it("routes bare mcp__ entries to mcpToolPatterns, not built-ins", () => {
-      writeAgent("cc", `---
-tools: Read, mcp__github__search_code, mcp__radius__*
----
-Prompt.`);
-      const agent = loadCustomAgents(tmpDir).get("cc")!;
-      expect(agent.builtinToolNames).toEqual(["read"]);
-      expect(agent.mcpToolPatterns).toEqual(["mcp__github__search_code", "mcp__radius__*"]);
-    });
-
-    it("reads a server-level mcp__<server> entry as the whole server, as Claude Code does", () => {
-      writeAgent("cc", `---
-tools: read, mcp__radius, mcp__a__b, mcp__c__*
----
-Prompt.`);
-      expect(loadCustomAgents(tmpDir).get("cc")!.mcpToolPatterns).toEqual(["mcp__radius__*", "mcp__a__b", "mcp__c__*"]);
-    });
-
-    it("reads Claude Code's disallowedTools key and maps its names", () => {
-      writeAgent("cc", `---
-disallowedTools: Write, Glob
----
-Prompt.`);
-      expect(loadCustomAgents(tmpDir).get("cc")!.disallowedTools).toEqual(["Write", "write", "Glob", "find"]);
-    });
-
-    it("keeps the exact deny entry next to the built-in it maps to", () => {
-      // An extension tool named `glob` must stay denied, not turn into a deny of `find`.
-      writeAgent("cc", `---
-disallowed_tools: glob, read
----
-Prompt.`);
-      expect(loadCustomAgents(tmpDir).get("cc")!.disallowedTools).toEqual(["glob", "find", "read"]);
-    });
-
-    it("prefers disallowed_tools when both keys are present", () => {
-      writeAgent("cc", `---
-disallowed_tools: bash
-disallowedTools: write
----
-Prompt.`);
-      expect(loadCustomAgents(tmpDir).get("cc")!.disallowedTools).toEqual(["bash"]);
-    });
-
-    it("leaves pi-style entries unchanged", () => {
-      writeAgent("pi", `---
-tools: read, grep, ext:foo/bar
-disallowed_tools: write
----
-Prompt.`);
-      const agent = loadCustomAgents(tmpDir).get("pi")!;
-      expect(agent.builtinToolNames).toEqual(["read", "grep"]);
-      expect(agent.extSelectors).toEqual(["ext:foo/bar"]);
-      expect(agent.mcpToolPatterns).toBeUndefined();
-      expect(agent.disallowedTools).toEqual(["write"]);
-    });
   });
 });
 

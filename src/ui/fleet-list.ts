@@ -15,6 +15,7 @@ import { isKeyRelease, Key, matchesKey, type ScrollViewScrollbar, sliceByColumn,
 import { hasAgentBadge } from "../agent-color.js";
 import { type AgentManager, isTopLevelAgent } from "../agent-manager.js";
 import type { AgentRecord, ViewerMarkdownMode } from "../types.js";
+import { formatElapsedCompact } from "../workflow/progress.js";
 import {
   type AgentActivity,
   agentRecordNameWidth,
@@ -79,14 +80,6 @@ type MainEntry = { kind: "main" };
 type AgentEntry = { kind: "agent"; record: AgentRecord };
 type WorkflowEntry = { kind: "workflow"; workflow: FleetWorkflow };
 type FleetEntry = MainEntry | WorkflowEntry | AgentEntry;
-
-/** Compact elapsed age: integer seconds, then one-decimal minutes/hours. */
-export function formatFleetElapsed(ms: number): string {
-  const seconds = Math.max(0, ms) / 1000;
-  if (seconds >= 3600) return `${(seconds / 3600).toFixed(1)}h`;
-  if (seconds >= 60) return `${(seconds / 60).toFixed(1)}m`;
-  return `${Math.round(seconds)}s`;
-}
 
 /** `↓ 13.1k tokens` — down-arrow prefix, compact magnitude, plural "tokens". */
 export function formatFleetTokens(count: number): string {
@@ -579,7 +572,7 @@ export class FleetList {
     // Frozen once the run settles, exactly as an agent's clock is.
     const elapsed = (workflow.completedAt ?? Date.now()) - workflow.startedAt;
     const agents = `${workflow.doneCount}/${workflow.totalCount} agent${workflow.totalCount === 1 ? "" : "s"}`;
-    const stats = `${agents} · ${formatFleetElapsed(elapsed)} · ${formatFleetTokens(workflow.tokens)}`;
+    const stats = `${agents} · ${formatElapsedCompact(elapsed)} · ${formatFleetTokens(workflow.tokens)}`;
     return rightAlign(left, selected ? theme.fg("text", stats) : theme.fg("dim", stats), width);
   }
 

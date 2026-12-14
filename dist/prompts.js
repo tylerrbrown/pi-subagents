@@ -108,14 +108,13 @@ ${envBlock}`;
  * turn. The child session renders its own `skills` (from its `skills:` setting), its
  * own `model`, its own `cwd` and its own extension sections after the inherited text.
  * Inheriting the parent's copies too listed them twice, showed the parent's skills to
- * children configured with `skills: false` or a preload list, named the parent's model
- * to a child running on another, and left copies that section-editing extensions in
- * the child cannot reach. It also made the result depend on timing:
- * `getSystemPrompt()` includes the extension sections only while the parent's turn runs.
+ * children configured with `skills: false` or a preload list, and named the parent's
+ * model to a child running on another. Appended extension instructions after `cwd` are
+ * kept, because the child may exclude the extension that supplied them.
  *
- * Returns the text before the `skills` and `model` sections that directly precede the
- * `cwd` section, or before `cwd` when there are neither. A prompt without the `cwd`
- * section (for example, a forced prompt) is returned unchanged.
+ * Removes the `cwd` section and the `skills` and `model` sections that directly precede
+ * it. A prompt without the `cwd` section (for example, a forced prompt) is returned
+ * unchanged.
  *
  * @param rendered  The parent's `ctx.getSystemPrompt()`.
  * @param cwd  The cwd the parent's prompt was rendered with.
@@ -125,7 +124,7 @@ export function inheritableParentPrompt(rendered, cwd) {
     const cwdAt = rendered.lastIndexOf(section);
     if (cwdAt < 0)
         return rendered;
-    return withoutTrailingSections(rendered.slice(0, cwdAt), ["skills", "model"]);
+    return withoutTrailingSections(rendered.slice(0, cwdAt), ["skills", "model"]) + rendered.slice(cwdAt + section.length);
 }
 /**
  * The parent's rendered system prompt without its `model` and `cwd` sections, for a

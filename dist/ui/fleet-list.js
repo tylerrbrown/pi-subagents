@@ -13,6 +13,7 @@
 import { isKeyRelease, Key, matchesKey, sliceByColumn, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { hasAgentBadge } from "../agent-color.js";
 import { isTopLevelAgent } from "../agent-manager.js";
+import { formatElapsedCompact } from "../workflow/progress.js";
 import { agentRecordNameWidth, appendMetrics, fgPreservingNestedStyles, formatAgentMetrics, formatAgentPosture, getAgentMetricParts, getAgentMetricWidths, padColumn, renderAgentRecordName, } from "./agent-widget.js";
 import { ConversationViewer, getConversationOverlayOptions } from "./conversation-viewer.js";
 /** Widget key for the below-editor fleet list. */
@@ -23,15 +24,6 @@ const MAX_AGENT_ROWS = 5;
 const TICK_MS = 200;
 /** How long a finished agent lingers in the list before it drops out. */
 const FINISHED_LINGER_MS = 4000;
-/** Compact elapsed age: integer seconds, then one-decimal minutes/hours. */
-export function formatFleetElapsed(ms) {
-    const seconds = Math.max(0, ms) / 1000;
-    if (seconds >= 3600)
-        return `${(seconds / 3600).toFixed(1)}h`;
-    if (seconds >= 60)
-        return `${(seconds / 60).toFixed(1)}m`;
-    return `${Math.round(seconds)}s`;
-}
 /** `↓ 13.1k tokens` — down-arrow prefix, compact magnitude, plural "tokens". */
 export function formatFleetTokens(count) {
     let compact;
@@ -489,7 +481,7 @@ export class FleetList {
         // Frozen once the run settles, exactly as an agent's clock is.
         const elapsed = (workflow.completedAt ?? Date.now()) - workflow.startedAt;
         const agents = `${workflow.doneCount}/${workflow.totalCount} agent${workflow.totalCount === 1 ? "" : "s"}`;
-        const stats = `${agents} · ${formatFleetElapsed(elapsed)} · ${formatFleetTokens(workflow.tokens)}`;
+        const stats = `${agents} · ${formatElapsedCompact(elapsed)} · ${formatFleetTokens(workflow.tokens)}`;
         return rightAlign(left, selected ? theme.fg("text", stats) : theme.fg("dim", stats), width);
     }
     renderAgentRow(rosterIndex, sel, record, width, theme, widths, metrics) {

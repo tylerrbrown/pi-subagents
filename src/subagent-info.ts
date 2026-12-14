@@ -12,7 +12,6 @@
  * listener reading it off any `subagents:*` event gets two meanings.
  * (`subagents:usage`'s per-message `usage` predates this rule.)
  */
-import { type AgentRecordEntryData, savedEntryAsNow } from "./agent-record-entry.js";
 import type { AgentRecord, StopReason } from "./types.js";
 import { getLifetimeTotal, type ReportedUsage, toReportedUsage } from "./usage.js";
 import type { WorkLaunch } from "./work-lifecycle.js";
@@ -107,31 +106,6 @@ export function toSubagentInfo(record: AgentRecord, now = Date.now()): SubagentI
     ...(total > 0 ? { tokens: { input: u.input, output: u.output, total } } : {}),
     ...(usage !== undefined ? { usage } : {}),
     ...(ownUsage !== undefined ? { ownUsage } : {}),
-  };
-}
-
-/**
- * A saved `subagents:record` entry as `SubagentInfo`. A lost agent reads as
- * stopped by the session ending ({@link savedEntryAsNow}), as
- * `get_subagent_result` reports it.
- */
-export function savedSubagentInfo(saved: AgentRecordEntryData): SubagentInfo {
-  const entry = savedEntryAsNow(saved);
-  return {
-    id: entry.id,
-    type: entry.type,
-    description: entry.description,
-    status: entry.status,
-    depth: 1,
-    startedAt: entry.startedAt,
-    ...(entry.completedAt !== undefined ? { completedAt: entry.completedAt } : {}),
-    durationMs: entry.completedAt !== undefined ? entry.completedAt - entry.startedAt : 0,
-    toolUses: 0,
-    ...(entry.result !== undefined ? { result: entry.result } : {}),
-    ...(entry.error !== undefined ? { error: entry.error } : {}),
-    ...(entry.sessionFile !== undefined ? { sessionFile: entry.sessionFile } : {}),
-    ...(entry.stopReason !== undefined ? { stopReason: entry.stopReason } : {}),
-    saved: true,
   };
 }
 

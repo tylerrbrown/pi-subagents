@@ -10,6 +10,7 @@ import { isTopLevelAgent } from "../agent-manager.js";
 import { getConfig } from "../agent-types.js";
 import { hasModelMismatch } from "../invocation-truth.js";
 import { getLifetimeCost, getLifetimeTotal, getSessionContextPercent } from "../usage.js";
+import { formatElapsed } from "../workflow/progress.js";
 // ---- Constants ----
 /** Maximum number of rendered lines before overflow collapse kicks in. */
 const MAX_WIDGET_LINES = 12;
@@ -144,10 +145,6 @@ export function formatTurns(turnCount, maxTurns) {
 }
 /** `763.0s`: a duration in text the model reads. Screens use `formatElapsed`. */
 export function formatMs(ms) {
-    if (ms >= 3_600_000)
-        return `${(ms / 3_600_000).toFixed(1)}h`;
-    if (ms >= 60_000)
-        return `${(ms / 60_000).toFixed(1)}m`;
     return `${(ms / 1000).toFixed(1)}s`;
 }
 const METRIC_KEYS = [
@@ -170,9 +167,9 @@ export function getAgentMetricParts(record, activity, theme, showCost, now = Dat
             ? formatSessionTokenAnnotations(getSessionContextPercent(activity?.session ?? record.session), theme, record.compactionCount)
             : "",
         cost: showCost ? formatCost(getLifetimeCost(record.lifetimeUsage)) : "",
-        elapsedDuration: formatMs((record.completedAt ?? now) - record.startedAt),
+        elapsedDuration: formatElapsed((record.completedAt ?? now) - record.startedAt),
         idleDuration: record.status === "running"
-            ? formatMs(now - (record.lastProgressAt ?? record.startedAt))
+            ? formatElapsed(now - (record.lastProgressAt ?? record.startedAt))
             : "",
     };
 }
