@@ -9,6 +9,7 @@ import {
   FleetList,
   type FleetUICtx,
   type FleetWorkflow,
+  formatFleetElapsed,
   formatFleetTokens,
 } from "../src/ui/fleet-list.js";
 
