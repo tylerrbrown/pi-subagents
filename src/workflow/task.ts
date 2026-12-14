@@ -21,7 +21,7 @@ import { escapeXml } from "../xml.js";
 import type { WorkflowRunEntryData } from "./entry.js";
 import type { WorkflowJournalEntry } from "./journal.js";
 import type { WorkflowMeta } from "./meta.js";
-import { activePhaseLabel, collapse, elapsedMs, stats, type WorkflowEntry, type WorkflowRunStatus } from "./progress.js";
+import { collapse, elapsedMs, stats, type WorkflowEntry, type WorkflowRunStatus } from "./progress.js";
 import type { WorkflowControl, WorkflowRunResult } from "./runtime.js";
 
 /** `wf_` + hex, matching Claude Code's `^wf_[a-z0-9-]{6,}$` run ids. */
@@ -175,7 +175,7 @@ export function updateWorkflowProgressBatch(
   const collapsed = collapse(task.workflowProgress);
   const { agents, logs } = collapsed;
   task.logs = logs;
-  task.phaseLabel = activePhaseLabel(collapsed, task.meta?.phases);
+  task.phaseLabel = "";
   // `agentCount` is what the runtime has scheduled, which can lead what the log
   // has seen — never let a recompute walk it backwards.
   task.agentCount = Math.max(task.agentCount, agents.length);

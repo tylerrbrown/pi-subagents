@@ -9,6 +9,7 @@ import type { LifetimeUsage } from "./usage.js";
 import type { WorkBinding, WorkLaunch } from "./work-lifecycle.js";
 
 export type { ThinkingLevel };
+export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 /** Agent type: any string name (built-in defaults or user-defined). */
 export type SubagentType = string;
@@ -81,6 +82,7 @@ export interface AgentConfig {
   /** Raw `ext:` selector entries from the `tools:` CSV, e.g. ["ext:foo", "ext:bar/x"].
    * Presence of any entry flips extension tools to an explicit allowlist. */
   extSelectors?: string[];
+  mcpToolPatterns?: string[];
   /** Tool denylist — these tools are removed even if `builtinToolNames` or extensions include them. */
   disallowedTools?: string[];
   /** true = inherit all, string[] = only listed, false = none */
@@ -212,6 +214,8 @@ export interface AgentTombstone {
   status: AgentStatus;
   /** Who or what ended it, when that wasn't a clean completion. */
   stopReason?: StopReason;
+  /** The worktree this result lived in is gone, so it cannot be resumed. */
+  worktreeLost?: boolean;
   contextGuard?: ContextGuardState;
   contextAborted?: boolean;
   /** This run received the context guard's wrap-up warning. */

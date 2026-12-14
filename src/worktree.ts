@@ -14,7 +14,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 export interface WorktreeInfo {
@@ -62,22 +62,6 @@ export interface WorktreeCleanupResult {
   path?: string;
   /** Preservation failure when the worktree had to be retained for recovery. */
   error?: string;
-}
-
-/** Convert Git's slash-separated repo prefix to a contained host path. */
-function safeRepoSubdir(prefix: string): string | undefined {
-  if (!prefix) return "";
-  const hostPrefix = prefix.split("/").join(sep).replace(/[\\/]+$/, "");
-  const normalized = normalize(hostPrefix);
-  if (
-    normalized === "."
-    || isAbsolute(normalized)
-    || normalized === ".."
-    || normalized.startsWith(`..${sep}`)
-  ) {
-    return normalized === "." ? "" : undefined;
-  }
-  return normalized;
 }
 
 /** True only when candidate is root itself or one of its descendants. */

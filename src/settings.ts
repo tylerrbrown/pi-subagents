@@ -444,6 +444,8 @@ const DEADLINE_MS_CEILING = 24 * 60 * 60_000;
 
 
 /** The settings typed as whole numbers. */
+export type SettingsScope = "global" | "project";
+
 export type NumericSettingKey =
   | "maxConcurrent" | "maxConcurrentForeground"
   | "defaultMaxTurns" | "graceTurns" | "headlessWaitMinutes" | "maxSubagentDepth";

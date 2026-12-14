@@ -14,8 +14,8 @@
  */
 import { type AgentRecordEntryData, savedEntryAsNow } from "./agent-record-entry.js";
 import type { AgentRecord, StopReason } from "./types.js";
-import type { WorkLaunch } from "./work-lifecycle.js";
 import { getLifetimeTotal, type ReportedUsage, toReportedUsage } from "./usage.js";
+import type { WorkLaunch } from "./work-lifecycle.js";
 
 export interface SubagentInfo {
   id: string;

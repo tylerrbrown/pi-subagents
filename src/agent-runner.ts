@@ -4,7 +4,7 @@
 
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, } from "node:path";
 import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
 import type { ExtensionContext, LoadExtensionsResult } from "@earendil-works/pi-coding-agent";
 import {
@@ -37,7 +37,7 @@ import { projectReadScopes } from "./project-scope.js";
 import { buildAgentPrompt, inheritableParentPrompt, type PromptExtras } from "./prompts.js";
 import { preloadSkills } from "./skill-loader.js";
 import { createStructuredCapture, createStructuredOutputTool, structuredRetryPrompt } from "./structured-output.js";
-import type { AgentCapabilityAdditions, AgentConfig, EffectiveThinkingLevel, SessionLayout, SubagentType, ThinkingLevel } from "./types.js";
+import type { AgentCapabilityAdditions, AgentConfig, EffectiveThinkingLevel, SessionLayout, SubagentType, } from "./types.js";
 import type { LifetimeUsage } from "./usage.js";
 import type { CompiledSchema } from "./workflow/json-schema.js";
 
@@ -809,68 +809,6 @@ function finalAssistant(session: AgentSession, startIndex: number): AssistantMes
     if (msg.role === "assistant") return msg;
   }
   return undefined;
-}
-
-/** The agent whose own nested children a run drains, and the manager that holds them. */
-export interface ChildDrain {
-  manager: NestedAgentManager;
-  parentAgentId: string;
-}
-
-/**
- * Keep an agent's run open while background children it started are still
- * running, and hand it each batch of their results as a further turn — the
- * main session's headless drain, one level down. Without it the run ends
- * first, the manager stops the children, and their work is lost while the
- * agent's answer calls them "running".
- *
- * Results the agent already read (`get_subagent_result`, an inline resume)
- * are marked consumed and not sent again; neither are children started before
- * `since` — a resume's earlier, cut-short run owned those, and the agent can
- * still fetch them by id. Ends when nothing is pending, the
- * run is aborted (signal or turn limit), or its last turn failed; the manager's
- * `abortOwnedChildren` then stops whatever is left, as before.
- */
-async function drainChildren(
-  session: AgentSession,
-  drain: ChildDrain | undefined,
-  run: { aborted: boolean },
-  signal: AbortSignal | undefined,
-  startIndex: number,
-  since: number,
-): Promise<void> {
-  if (!drain) return;
-  while (!run.aborted && signal?.aborted !== true && finalTurnError(session, startIndex) === undefined) {
-    const unread = drain.manager.settledChildren(drain.parentAgentId)
-      .filter(r => !r.resultConsumed && r.startedAt >= since);
-    if (unread.length > 0) {
-      for (const r of unread) r.resultConsumed = true;
-      await session.prompt(formatChildCompletions(unread));
-      continue;
-    }
-    // No prompt is active while it waits, so pi only queues a steer (the
-    // record still says "running", so steering is accepted). Run it as the next
-    // turn rather than leave it until a child finishes. Already expanded when
-    // it was queued, hence no second expansion.
-    if (session.getSteeringMessages().length > 0) {
-      await session.prompt(session.clearQueue().steering.join("\n\n"), { expandPromptTemplates: false });
-      continue;
-    }
-    let unsubscribe = () => {};
-    const steered = new Promise<void>(resolve => {
-      unsubscribe = session.subscribe(event => {
-        if (event.type === "queue_update" && event.steering.length > 0) resolve();
-      });
-    });
-    try {
-      const childPending = drain.manager.waitForChild(drain.parentAgentId);
-      if (!(await abortable(Promise.race([childPending, steered.then(() => true)]), signal))) return;
-    } catch {
-      return; // stopped while waiting: the settle path stops the children
-    } finally {
-      unsubscribe();
-    }
-  }
 }
 
 /** The agent whose own nested children a run drains, and the manager that holds them. */
