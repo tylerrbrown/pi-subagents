@@ -14,9 +14,6 @@
  * in docs/rpc.md. Mirrors subagent-info.ts.
  *
  * A key whose value is unknown is omitted, never present as `undefined`.
- *
- * Fork: this fork's `WorkflowTask` keeps no cached phase label or per-agent
- * failure list, so `phaseLabel` and `failures` are not part of this shape.
  */
 import { collapse, elapsedMs, stats, } from "./workflow/progress.js";
 /**
@@ -56,10 +53,41 @@ export function toWorkflowInfo(task, now = Date.now()) {
         failedCount,
         totalTokens: task.totalTokens,
         totalToolCalls: task.totalToolCalls,
+        phaseLabel: task.phaseLabel,
         ...(task.meta?.description !== undefined ? { description: task.meta.description } : {}),
         ...(task.toolCallId !== undefined ? { toolCallId: task.toolCallId } : {}),
         ...(task.endTime !== undefined ? { completedAt: task.endTime } : {}),
         ...(task.error !== undefined ? { error: task.error } : {}),
+        ...(task.failures !== undefined ? { failures: task.failures } : {}),
+        ...(task.stopReason !== undefined ? { stopReason: task.stopReason } : {}),
+    };
+}
+/**
+ * A saved `subagents:workflow-run` record as `WorkflowDetail`. A `running`
+ * record with no live run behind it was lost when the session ended, so it
+ * reads as killed by the session ending.
+ */
+export function savedWorkflowDetail(entry) {
+    const lost = entry.status === "running";
+    const stopReason = lost ? "session_end" : entry.stopReason;
+    return {
+        id: entry.runId,
+        name: entry.name,
+        status: lost ? "killed" : entry.status,
+        startedAt: entry.startTime,
+        durationMs: entry.endTime !== undefined ? entry.endTime - entry.startTime : 0,
+        agentCount: 0,
+        doneCount: 0,
+        failedCount: 0,
+        totalTokens: 0,
+        totalToolCalls: 0,
+        phaseLabel: "",
+        ...(entry.endTime !== undefined ? { completedAt: entry.endTime } : {}),
+        ...(stopReason !== undefined ? { stopReason } : {}),
+        saved: true,
+        version: 0,
+        agents: [],
+        logs: [],
     };
 }
 /** The summary plus the current collapsed per-agent snapshot and logs (fresh objects). */

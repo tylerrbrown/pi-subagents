@@ -18,7 +18,7 @@ import { Type } from "typebox";
 import { abortable } from "./abortable.js";
 import { hasAgentBadge, renderAgentName } from "./agent-color.js";
 import { AgentManager, isTopLevelAgent } from "./agent-manager.js";
-import { getAgentConversation, getDefaultContextThresholds, getDefaultMaxTurns, getDefaultRunDeadlineMs, getGraceTurns, getRememberAgents, normalizeMaxTurns, resolveEffectiveContextThresholds, resolveEffectiveMaxTurns, SUBAGENT_TOOL_NAMES, setDefaultContextThresholds, setDefaultMaxTurns, setDefaultRunDeadlineMs, setGraceTurns, setRememberAgents, steerAgent } from "./agent-runner.js";
+import { getAgentConversation, getDefaultContextThresholds, getDefaultMaxTurns, getDefaultRunDeadlineMs, getGraceTurns, getRememberAgents, getSessionLayout, normalizeMaxTurns, resolveEffectiveContextThresholds, resolveEffectiveMaxTurns, SUBAGENT_TOOL_NAMES, setDefaultContextThresholds, setDefaultMaxTurns, setDefaultRunDeadlineMs, setGraceTurns, setRememberAgents, setSessionLayout, steerAgent } from "./agent-runner.js";
 import { rowDescription, sourceIndicator, sourceLegend } from "./agent-source-badge.js";
 import { BUILTIN_TOOL_NAMES, getAgentConfig, getAllTypes, getAvailableTypes, getConfig, getFallbackSubagent, isDefaultsDisabled, NO_FALLBACK, registerAgents, resolveEnabledType, resolveSpawnType, resolveType, setDefaultsDisabled, setFallbackSubagent } from "./agent-types.js";
 import { getCacheRetention, setCacheRetention } from "./cache-retention.js";
@@ -42,7 +42,7 @@ import { SubagentScheduler } from "./schedule.js";
 import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
 import { applyAndEmitLoaded, loadSettings, saveAndEmitChanged } from "./settings.js";
 import { getFailureNote, getForegroundOutcomeNote, getStatusNote, partialOutputSuffix } from "./status-note.js";
-import { toPublicAgentInfo } from "./subagent-info.js";
+import { toPublicAgentInfo, } from "./subagent-info.js";
 import { createMentionProvider, mentionRoster } from "./ui/agent-mention.js";
 import { AgentWidget, buildInvocationTags, describeActivity, fgPreservingNestedStyles, formatCost, formatDuration, formatMs, formatTokens, formatTurns, getDisplayName, getPromptModeLabel, SPINNER, } from "./ui/agent-widget.js";
 import { ConversationViewer, getConversationOverlayOptions } from "./ui/conversation-viewer.js";
@@ -55,16 +55,16 @@ import { getLifetimeCost, getLifetimeTotal, getSessionContextPercent, PendingUsa
 import { beginBlockingWait, endBlockingWait, getWaitCeilingMs, noteWaitOutcome, PARALLEL_JOIN_REFUSAL, resetBlockingWaits, setWaitCeilingMs, shouldRefuseRepeatJoin, waitWithCeiling } from "./wait-ceiling.js";
 import { retainedWorkSnapshots, validateWorkBinding, WorkBindingSchema } from "./work-lifecycle.js";
 import { decideWorkflowCollision, FOREIGN_WORKFLOW_TOOL_NAMES } from "./workflow/collisions.js";
-import { WORKFLOW_ENTRY_TYPE, workflowEntryData } from "./workflow/entry.js";
+import { latestWorkflowRunEntries, WORKFLOW_ENTRY_TYPE, WORKFLOW_RUN_ENTRY_TYPE, workflowEntryData, workflowRunEntryData } from "./workflow/entry.js";
 import { createWorkflowHost } from "./workflow/host.js";
 import { appendJournal, readJournal } from "./workflow/journal.js";
 import { extractMeta, workflowCallName } from "./workflow/meta.js";
-import { elapsedMs } from "./workflow/progress.js";
+import { elapsedMs, formatElapsed } from "./workflow/progress.js";
 import { runWorkflow } from "./workflow/runtime.js";
 import { resolveWorkflowScript } from "./workflow/saved.js";
 import { completeWorkflowTask, createWorkflowTask, failWorkflowTask, formatWorkflowNotification, resolveResumeTarget, updateWorkflowProgressBatch, workflowResultText, workflowRunId } from "./workflow/task.js";
 import { fullWorkflowToolDescription } from "./workflow/tool-description.js";
-import { toWorkflowDetail, toWorkflowInfo, workflowArgs, workflowResult } from "./workflow-info.js";
+import { savedWorkflowDetail, toWorkflowDetail, toWorkflowInfo, workflowArgs, workflowResult } from "./workflow-info.js";
 import { isWorktreeIsolationEnabled, setWorktreeIsolationEnabled } from "./worktree.js";
 import { escapeXml } from "./xml.js";
 // ---- Shared helpers ----
@@ -90,6 +90,8 @@ export function renderRunningAgentStatus(frame, statsText, activity, theme) {
 }
 /** How long a foreground `Agent` call runs before its row offers ctrl+b. */
 const BACKGROUND_HINT_DELAY_MS = 2000;
+/** Above this many lost agents, one summary replaces the per-agent notices (Claude Code's cap). */
+const _LOST_AGENT_NOTICE_LIMIT = 20;
 /** Format an agent's lifetime token total, or "" when zero. */
 function formatLifetimeTokens(o) {
     const t = getLifetimeTotal(o.lifetimeUsage);
@@ -250,6 +252,20 @@ function buildDetails(base, record, activity, overrides) {
         ...overrides,
     };
 }
+/** AgentDetails for a run answered from its saved record, which keeps no usage stats. */
+function _savedRecordDetails(saved) {
+    return {
+        displayName: getDisplayName(saved.type),
+        description: saved.description,
+        subagentType: saved.type,
+        toolUses: 0,
+        tokens: "",
+        durationMs: (saved.completedAt ?? saved.startedAt) - saved.startedAt,
+        status: saved.status,
+        agentId: saved.id,
+        error: saved.error,
+    };
+}
 /** Build notification details for the custom message renderer. */
 function buildNotificationDetails(record, activity) {
     const totalTokens = getLifetimeTotal(record.lifetimeUsage);
@@ -349,7 +365,7 @@ export default function (pi) {
                     parts.push(costText);
             }
             if (d.durationMs > 0)
-                parts.push(formatMs(d.durationMs));
+                parts.push(formatElapsed(d.durationMs));
             if (parts.length) {
                 line += "\n  " + parts.map(p => theme.fg("dim", p)).join(" " + theme.fg("dim", "·") + " ");
             }
@@ -1095,7 +1111,10 @@ export default function (pi) {
                 workflows: {
                     get: (id) => {
                         const task = workflowTasks.get(id);
-                        return task ? toWorkflowDetail(task) : undefined;
+                        if (task)
+                            return toWorkflowDetail(task);
+                        const entry = currentCtx && latestWorkflowRunEntries(currentCtx.sessionManager.getBranch()).find((e) => e.runId === id);
+                        return entry ? savedWorkflowDetail(entry) : undefined;
                     },
                     list: () => [...workflowTasks.values()].map(task => toWorkflowInfo(task)),
                 },
@@ -1924,6 +1943,7 @@ export default function (pi) {
         setFleetView: setFleetViewEnabled,
         setAgentMentions: setAgentMentionMode,
         setRememberAgents,
+        setSessionLayout,
         setCacheRetention,
         setWidgetMode: setWidgetMode,
         setOutputTranscript: setOutputTranscriptDefault,
@@ -2218,12 +2238,14 @@ Terse command-style prompts produce shallow, generic work.
             }
             // ---- Completed / Steered ----
             if (details.status === "completed" || details.status === "steered") {
-                const duration = formatMs(details.durationMs);
                 const isSteered = details.status === "steered";
                 const icon = isSteered ? theme.fg("warning", "✓") : theme.fg("success", "✓");
                 const s = stats(details);
                 let line = icon + (s ? " " + s : "");
-                line += " " + theme.fg("dim", "·") + " " + theme.fg("dim", duration);
+                // A run under a second is effectively instant: show no duration.
+                if (details.durationMs >= 1000) {
+                    line += " " + theme.fg("dim", "·") + " " + theme.fg("dim", formatElapsed(details.durationMs));
+                }
                 if (expanded) {
                     const resultText = result.content[0]?.type === "text" ? result.content[0].text : "";
                     if (resultText) {
@@ -3112,6 +3134,17 @@ Terse command-style prompts produce shallow, generic work.
      * agent uses — the completion outbox, which delivers at the parent's next
      * boundary — rendered by the existing `subagent-notification` renderer.
      */
+    /**
+     * Save a `SubagentWorkflow` run's record: `running` when it starts, final
+     * when it settles. What `resumeFromRunId` and the lost-run notice read once
+     * the in-memory run is gone (see {@link WORKFLOW_RUN_ENTRY_TYPE}).
+     */
+    function saveWorkflowRun(task) {
+        try {
+            pi.appendEntry(WORKFLOW_RUN_ENTRY_TYPE, workflowRunEntryData(task));
+        }
+        catch { /* stale `pi` after a session replacement */ }
+    }
     function notifyWorkflowFinished(task) {
         redrawWorkflowSurfaces();
         const result = workflowResultText(task);
@@ -3196,7 +3229,9 @@ Terse command-style prompts produce shallow, generic work.
             }, theme);
         },
         execute: async (toolCallId, params, _signal, _onUpdate, ctx) => {
-            const resumeFrom = resolveResumeTarget(params.resumeFromRunId, workflowTasks);
+            // The session's saved records too: a run from before a reload or a
+            // restart is no longer in memory, but its journal still is on disk.
+            const resumeFrom = resolveResumeTarget(params.resumeFromRunId, workflowTasks, latestWorkflowRunEntries(ctx.sessionManager.getBranch()));
             if (resumeFrom !== undefined && !resumeFrom.ok)
                 return textResult(resumeFrom.message);
             // A resume with no source of its own re-runs what that run ran. The
@@ -3248,6 +3283,7 @@ Terse command-style prompts produce shallow, generic work.
                 ...(replay !== undefined && replay.length > 0 ? { replay, resumedFrom: resumeFrom.runId } : {}),
             });
             workflowTasks.set(runId, task);
+            saveWorkflowRun(task);
             // The run's own row has to appear now, not when it settles. Its agents
             // are owned by it, so their lifecycle callbacks no longer refresh these
             // surfaces — nothing else would register the widget for a run whose
@@ -3865,6 +3901,7 @@ Definitions are read-only in /agents.`, "info");
             fleetView: isFleetViewEnabled(),
             agentMentions: getAgentMentionMode(),
             rememberAgents: getRememberAgents(),
+            sessionLayout: getSessionLayout(),
             cacheRetention: getCacheRetention(),
             widgetMode: getWidgetMode(),
             outputTranscript: getOutputTranscriptDefault(),

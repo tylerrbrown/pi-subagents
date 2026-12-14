@@ -4,8 +4,8 @@
 
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import type { Model } from "@earendil-works/pi-ai";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
 import type { ExtensionContext, LoadExtensionsResult } from "@earendil-works/pi-coding-agent";
 import {
   type AgentSession,
@@ -37,7 +37,7 @@ import { projectReadScopes } from "./project-scope.js";
 import { buildAgentPrompt, inheritableParentPrompt, type PromptExtras } from "./prompts.js";
 import { preloadSkills } from "./skill-loader.js";
 import { createStructuredCapture, createStructuredOutputTool, structuredRetryPrompt } from "./structured-output.js";
-import type { AgentCapabilityAdditions, AgentConfig, EffectiveThinkingLevel, SubagentType } from "./types.js";
+import type { AgentCapabilityAdditions, AgentConfig, EffectiveThinkingLevel, SessionLayout, SubagentType, ThinkingLevel } from "./types.js";
 import type { LifetimeUsage } from "./usage.js";
 import type { CompiledSchema } from "./workflow/json-schema.js";
 
@@ -525,6 +525,19 @@ export function armRunDeadline(deadlineMs: number | undefined, abort: () => void
   };
 }
 
+/**
+ * Where a persisted subagent session is created, from the `sessionLayout`
+ * setting. `per-parent` by default: pi reads its sessions folder one level
+ * deep, so a child saved in a folder of its own stays out of `--continue`,
+ * `/resume` and id lookup, which then show only the user's conversations.
+ */
+let sessionLayout: SessionLayout = "per-parent";
+
+/** Where persisted subagent sessions are created. */
+export function getSessionLayout(): SessionLayout { return sessionLayout; }
+/** Set where persisted subagent sessions are created. */
+export function setSessionLayout(layout: SessionLayout): void { sessionLayout = layout; }
+
 /** Additional turns allowed after the soft limit steer message. */
 let graceTurns = 5;
 
@@ -764,31 +777,100 @@ function getLastAssistantText(session: AgentSession, startIndex = 0): string {
 
 /**
  * Error message of THIS invocation's final assistant message, when that turn
- * failed. Two failure shapes, both keyed off how the final turn STOPPED:
+ * failed. Three failure shapes, all keyed off how the final turn STOPPED:
  *   - stopReason "error": a provider failure pi resolved instead of rejecting
  *     (any text; partial output is surfaced separately).
+ *   - stopReason "aborted": the run was cut short, e.g. an extension inside the
+ *     child called `ctx.abort()` (#494). Aborts this extension causes still
+ *     settle as "stopped" (parent/user stop) or "aborted" (turn limit): the
+ *     manager's `settleOutcome` ranks both above a failure.
  *   - stopReason "length" with NO text: a silent max-token death — the run hit
  *     the output-token ceiling before writing anything, which would otherwise
  *     land as a "completed" run with an empty result (the #144 symptom).
  * Everything else completes: a clean "stop"/"toolUse" final, and — crucially — a
  * "length" stop that DID produce text (a legitimate truncated-but-useful answer).
- * "aborted" is handled by the manager's abort flag / "stopped" guard, not here.
  * Bounded by `startIndex` (like the text fallback) so a resume that produced no
  * assistant message of its own never inherits a PRIOR turn's stop reason.
  */
 function finalTurnError(session: AgentSession, startIndex = 0): string | undefined {
-  for (let i = session.messages.length - 1; i >= startIndex; i--) {
-    const msg = session.messages[i];
-    if (msg.role !== "assistant") continue;
-    if (msg.stopReason === "error") {
-      return (msg as { errorMessage?: string }).errorMessage?.trim() || "provider error with no output";
-    }
-    if (msg.stopReason === "length" && !extractText(msg.content).trim()) {
-      return "run hit the output token limit before producing any text";
-    }
-    return undefined;
+  const msg = finalAssistant(session, startIndex);
+  if (msg?.stopReason === "error") return msg.errorMessage?.trim() || "provider error with no output";
+  if (msg?.stopReason === "aborted") return msg.errorMessage?.trim() || "run was aborted";
+  if (msg?.stopReason === "length" && !extractText(msg.content).trim()) {
+    return "run hit the output token limit before producing any text";
   }
   return undefined;
+}
+
+/** The last assistant message at or after `startIndex`: how this invocation's final turn ended. */
+function finalAssistant(session: AgentSession, startIndex: number): AssistantMessage | undefined {
+  for (let i = session.messages.length - 1; i >= startIndex; i--) {
+    const msg = session.messages[i];
+    if (msg.role === "assistant") return msg;
+  }
+  return undefined;
+}
+
+/** The agent whose own nested children a run drains, and the manager that holds them. */
+export interface ChildDrain {
+  manager: NestedAgentManager;
+  parentAgentId: string;
+}
+
+/**
+ * Keep an agent's run open while background children it started are still
+ * running, and hand it each batch of their results as a further turn — the
+ * main session's headless drain, one level down. Without it the run ends
+ * first, the manager stops the children, and their work is lost while the
+ * agent's answer calls them "running".
+ *
+ * Results the agent already read (`get_subagent_result`, an inline resume)
+ * are marked consumed and not sent again; neither are children started before
+ * `since` — a resume's earlier, cut-short run owned those, and the agent can
+ * still fetch them by id. Ends when nothing is pending, the
+ * run is aborted (signal or turn limit), or its last turn failed; the manager's
+ * `abortOwnedChildren` then stops whatever is left, as before.
+ */
+async function drainChildren(
+  session: AgentSession,
+  drain: ChildDrain | undefined,
+  run: { aborted: boolean },
+  signal: AbortSignal | undefined,
+  startIndex: number,
+  since: number,
+): Promise<void> {
+  if (!drain) return;
+  while (!run.aborted && signal?.aborted !== true && finalTurnError(session, startIndex) === undefined) {
+    const unread = drain.manager.settledChildren(drain.parentAgentId)
+      .filter(r => !r.resultConsumed && r.startedAt >= since);
+    if (unread.length > 0) {
+      for (const r of unread) r.resultConsumed = true;
+      await session.prompt(formatChildCompletions(unread));
+      continue;
+    }
+    // No prompt is active while it waits, so pi only queues a steer (the
+    // record still says "running", so steering is accepted). Run it as the next
+    // turn rather than leave it until a child finishes. Already expanded when
+    // it was queued, hence no second expansion.
+    if (session.getSteeringMessages().length > 0) {
+      await session.prompt(session.clearQueue().steering.join("\n\n"), { expandPromptTemplates: false });
+      continue;
+    }
+    let unsubscribe = () => {};
+    const steered = new Promise<void>(resolve => {
+      unsubscribe = session.subscribe(event => {
+        if (event.type === "queue_update" && event.steering.length > 0) resolve();
+      });
+    });
+    try {
+      const childPending = drain.manager.waitForChild(drain.parentAgentId);
+      if (!(await abortable(Promise.race([childPending, steered.then(() => true)]), signal))) return;
+    } catch {
+      return; // stopped while waiting: the settle path stops the children
+    } finally {
+      unsubscribe();
+    }
+  }
 }
 
 /** The agent whose own nested children a run drains, and the manager that holds them. */
@@ -899,6 +981,13 @@ export async function bindExtensionsWithStartupObservation(
   observe?.(false);
   await session.bindExtensions({ onError });
   if (noExtensions) observe?.(true);
+}
+
+function reopenSession(file: string, parentSessionFile: string | undefined, sessionDir: string | undefined): SessionManager {
+  const opened = SessionManager.open(file, sessionDir);
+  const owner = opened.getHeader()?.parentSession;
+  if (owner === undefined || owner === parentSessionFile) return opened;
+  return SessionManager.forkFrom(file, opened.getCwd(), sessionDir, { parentSession: parentSessionFile });
 }
 
 export async function runAgent(
@@ -1332,15 +1421,26 @@ export async function runAgent(
   // which `rememberAgents` supplies for top-level agents only. Same precedence
   // as `outputTranscript`.
   const persistSession = agentConfig?.persistSession ?? (options.nested ? false : rememberAgents);
+  const parentSessionFile = ctx.sessionManager?.getSessionFile?.();
+  // `per-parent`: a folder named after the spawning session, beside its file.
+  // A parent with no file (`--no-session`, a bare ctx) has nowhere to nest it,
+  // so its children stay where pi would put them, as with `flat`.
+  const parentSessionId = ctx.sessionManager?.getSessionId?.();
+  const childSessionDir = configuredSessionDir
+    ?? (sessionLayout === "per-parent" && parentSessionFile && parentSessionId
+      ? join(dirname(parentSessionFile), parentSessionId)
+      : defaultSessionDir);
   const sessionManager = options.resumeSessionFile
     // Reopening an existing conversation: the file already carries its own
     // header (cwd, parent) and history, so none of the create-time options
-    // apply. `sessionDir` still matters for a later /new or /branch off it.
-    ? SessionManager.open(options.resumeSessionFile, configuredSessionDir ?? defaultSessionDir)
+    // apply. `sessionDir` still matters where the copy goes when another
+    // parent resumes it, and for a later /new or /branch off it.
+    ? reopenSession(options.resumeSessionFile, parentSessionFile, childSessionDir)
     : persistSession
-      ? SessionManager.create(effectiveCwd, configuredSessionDir ?? defaultSessionDir, {
-          // Optional metadata — it only nests the subagent under its spawner in
-          // `/resume`. Until `rememberAgents` this ran solely for the rare
+      ? SessionManager.create(effectiveCwd, childSessionDir, {
+          // Optional metadata: `flat` children nest under their spawner in
+          // `/resume`, and a resume compares it to tell whose child it is
+          // (reopenSession). Until `rememberAgents` this ran solely for the rare
           // `persist_session: true` agent; now it runs for every spawn, so a
           // context without a session manager (a bare programmatic ctx) must
           // still persist rather than take the whole spawn down.
@@ -1378,7 +1478,11 @@ export async function runAgent(
     sessionOpts.thinkingLevel = thinkingLevel;
   }
 
-  const { session } = await runInChildSessionContext(() => createAgentSession(sessionOpts));
+  const { session, modelFallbackMessage } = await runInChildSessionContext(() => createAgentSession(sessionOpts));
+  // Pi could not use the model the reopened conversation recorded and fell back
+  // to its default. Warned the way pi warns at its own session start, and the
+  // way an out-of-scope model is warned: to the user, not the model.
+  if (modelFallbackMessage) ctx.ui.notify(modelFallbackMessage, "warning");
   // Before bindExtensions, so session_start handlers already see the wrapper.
   installCacheRetention(session, agentConfig?.cacheRetention ?? getCacheRetention());
 
@@ -1575,6 +1679,7 @@ export async function runAgent(
       if (options.signal?.aborted === true || runStopped()) break;
       if (attempt === 1) {
         if (structuredCapture === undefined || structuredCapture.json !== undefined) break;
+        if (finalAssistant(session, startLen)?.stopReason === "aborted") break;
         structuredRetried = true;
       }
       await promptBounded(attempt === 0 ? effectivePrompt : structuredRetryPrompt(structuredCapture!));

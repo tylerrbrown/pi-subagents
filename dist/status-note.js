@@ -14,7 +14,8 @@
  *
  * `stopped` (a human aborted it) is deliberately distinct from `aborted` (the
  * turn limit was hit) — the parent should treat human intervention differently
- * from a budget cutoff.
+ * from a budget cutoff. A `stopped` agent whose `stopReason` is `session_end`
+ * was stopped by the session shutting down, not by a human.
  */
 export function getStatusNote(status, stopReason, contextAborted = false, contextSteered = false) {
     switch (status) {
@@ -126,6 +127,8 @@ function stoppedBy(stopReason) {
             return "stopped because the session shut down";
         case "parent":
             return "stopped because its parent agent finished";
+        case "session_end":
+            return "stopped when the previous session ended,";
         default:
             return "stopped";
     }

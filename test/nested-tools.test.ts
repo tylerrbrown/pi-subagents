@@ -100,6 +100,16 @@ describe("child-safe nested Agent tools", () => {
     expect(prompt).toContain("Relative paths resolve from the agent working directory");
   });
 
+  // #457: the child must see what each allowed agent is for, as the main
+  // session does — and nothing about agents outside its allowlist.
+  it("lists each allowed agent type with its description and tools", () => {
+    writeAgent("tracer", "", "Traces call sites. Use it for callers.");
+    const [agent] = tools(["tracer"]);
+    expect(agent.description).toContain("- tracer: Traces call sites. Use it for callers. (Tools: read)");
+    expect(agent.description).not.toContain("scout");
+    expect(agent.description).not.toContain("reviewer");
+  });
+
   // The runner keeps a parent's run open until its background children report,
   // so the parent must not hand in an answer that calls them still running —
   // the live failure was a child reporting "both are running" just before they

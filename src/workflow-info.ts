@@ -14,10 +14,9 @@
  * in docs/rpc.md. Mirrors subagent-info.ts.
  *
  * A key whose value is unknown is omitted, never present as `undefined`.
- *
- * Fork: this fork's `WorkflowTask` keeps no cached phase label or per-agent
- * failure list, so `phaseLabel` and `failures` are not part of this shape.
  */
+
+import type { WorkflowRunEntryData } from "./workflow/entry.js";
 import {
   collapse,
   elapsedMs,
@@ -43,12 +42,24 @@ export interface WorkflowInfo {
   failedCount: number;
   totalTokens: number;
   totalToolCalls: number;
+  /** `Reviewing (2/3)` — phases with work outstanding, or `""`. */
+  phaseLabel: string;
   /** From the script's `meta`. */
   description?: string;
   /** The `tool_use_id` of the call that started this; absent on the CLI path. */
   toolCallId?: string;
   completedAt?: number;
   error?: string;
+  /** Per-agent failure lines, when the run failed with any. */
+  failures?: string[];
+  /** `session_end`: a `killed` run stopped by the session shutting down, not by the user. */
+  stopReason?: "session_end";
+  /**
+   * Built from the session's saved run record, not a live run:
+   * `subagents:rpc:workflow_get` after a reload or a restart. Counts were not
+   * saved, so they read 0, and `agents` and `logs` are empty.
+   */
+  saved?: true;
 }
 
 /** One agent in a `WorkflowDetail`, a fixed subset of the internal entry. */
@@ -129,10 +140,42 @@ export function toWorkflowInfo(task: WorkflowTask, now = Date.now()): WorkflowIn
     failedCount,
     totalTokens: task.totalTokens,
     totalToolCalls: task.totalToolCalls,
+    phaseLabel: task.phaseLabel,
     ...(task.meta?.description !== undefined ? { description: task.meta.description } : {}),
     ...(task.toolCallId !== undefined ? { toolCallId: task.toolCallId } : {}),
     ...(task.endTime !== undefined ? { completedAt: task.endTime } : {}),
     ...(task.error !== undefined ? { error: task.error } : {}),
+    ...(task.failures !== undefined ? { failures: task.failures } : {}),
+    ...(task.stopReason !== undefined ? { stopReason: task.stopReason } : {}),
+  };
+}
+
+/**
+ * A saved `subagents:workflow-run` record as `WorkflowDetail`. A `running`
+ * record with no live run behind it was lost when the session ended, so it
+ * reads as killed by the session ending.
+ */
+export function savedWorkflowDetail(entry: WorkflowRunEntryData): WorkflowDetail {
+  const lost = entry.status === "running";
+  const stopReason = lost ? "session_end" : entry.stopReason;
+  return {
+    id: entry.runId,
+    name: entry.name,
+    status: lost ? "killed" : entry.status,
+    startedAt: entry.startTime,
+    durationMs: entry.endTime !== undefined ? entry.endTime - entry.startTime : 0,
+    agentCount: 0,
+    doneCount: 0,
+    failedCount: 0,
+    totalTokens: 0,
+    totalToolCalls: 0,
+    phaseLabel: "",
+    ...(entry.endTime !== undefined ? { completedAt: entry.endTime } : {}),
+    ...(stopReason !== undefined ? { stopReason } : {}),
+    saved: true,
+    version: 0,
+    agents: [],
+    logs: [],
   };
 }
 

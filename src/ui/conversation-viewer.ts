@@ -11,8 +11,9 @@ import { renderAgentName } from "../agent-color.js";
 import { extractText } from "../context.js";
 import type { AgentRecord, ViewerMarkdownMode } from "../types.js";
 import { getLifetimeCost, getLifetimeTotal, getSessionContextPercent } from "../usage.js";
+import { formatElapsed } from "../workflow/progress.js";
 import type { Theme } from "./agent-widget.js";
-import { type AgentActivity, buildInvocationTags, describeActivity, fgPreservingNestedStyles, formatCost, formatDuration, formatSessionTokens, getPromptModeLabel } from "./agent-widget.js";
+import { type AgentActivity, buildInvocationTags, describeActivity, fgPreservingNestedStyles, formatCost, formatSessionTokens, getPromptModeLabel } from "./agent-widget.js";
 import { createViewerKeys, type ViewerKeybindings, type ViewerKeys } from "./viewer-keys.js";
 
 /** Base lines consumed by chrome: top border + header + header sep + footer sep + footer + bottom border. */
@@ -537,7 +538,9 @@ export class ConversationViewer implements Component, Focusable {
         : this.record.status === "error"
           ? th.fg("error", "✗")
           : th.fg("dim", "○");
-    const duration = formatDuration(this.record.startedAt, this.record.completedAt);
+    const elapsed = formatElapsed((this.record.completedAt ?? Date.now()) - this.record.startedAt);
+    // The header shows status only as an icon, so a live clock says so in words.
+    const duration = this.record.completedAt ? elapsed : `${elapsed} (running)`;
 
     const headerParts: string[] = [duration];
     const toolUses = this.activity?.toolUses ?? this.record.toolUses;
@@ -877,6 +880,9 @@ export class ConversationViewer implements Component, Focusable {
       lines.push(truncateToWidth(th.fg("accent", "▍ ") + th.fg("dim", act), width));
     }
 
-    return lines.map(l => truncateToWidth(l, width));
+    // Only clamp what actually overflows: `truncateToWidth` takes a slow,
+    // character-by-character path for any line carrying an escape sequence, and
+    // a tool block's rows are already rendered at this width by its component.
+    return lines.map(l => (visibleWidth(l) > width ? truncateToWidth(l, width) : l));
   }
 }

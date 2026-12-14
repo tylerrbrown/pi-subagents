@@ -408,7 +408,8 @@ describe("cleanupWorktree — failure path", () => {
     // only recoverable copy left for the caller.
     const wt = (await createWorktree(pi, repoDir, "corrupt"))!;
     writeFileSync(join(wt.path, "work.txt"), "agent output");
-    // Replace rather than overwrite Git's hidden file (Windows disallows the latter).
+    // Break the worktree's link back to the repo. Removed first: git for Windows
+    // marks `.git` hidden, and Windows refuses to overwrite a hidden file.
     rmSync(join(wt.path, ".git"));
     writeFileSync(join(wt.path, ".git"), "gitdir: /nonexistent/path/that/is/not/a/repo");
 

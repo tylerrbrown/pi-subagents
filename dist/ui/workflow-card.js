@@ -31,7 +31,7 @@
  * arranges what that module returns.
  */
 import { stripTerminalSequences, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { buildPhaseGroups, collapse, formatDuration, header, sizeWarning, stats, } from "../workflow/progress.js";
+import { buildPhaseGroups, collapse, formatElapsed, header, sizeWarning, stats, } from "../workflow/progress.js";
 /**
  * Header re-render cadence. Claude Code ticks the workflow clock once a second,
  * not at the 80ms spinner cadence — the running glyph is static, so there is
@@ -147,7 +147,7 @@ export function agentStatSegments(entry) {
     if (entry.toolCalls)
         parts.push(`${entry.toolCalls} tool call${entry.toolCalls === 1 ? "" : "s"}`);
     if (entry.durationMs)
-        parts.push(formatDuration(entry.durationMs));
+        parts.push(formatElapsed(entry.durationMs));
     return parts;
 }
 /**

@@ -1,0 +1,6 @@
+# Check text out with LF everywhere. Frontmatter parsing (agent files, the
+# workflow-authoring SKILL.md) and byte-identical template tests expect LF; a
+# Windows checkout with core.autocrlf would otherwise convert them to CRLF.
+* text=auto eol=lf
+# Fork: keep Tyler's commit/push override across upstream merges.
+AGENTS.md merge=fork-agents

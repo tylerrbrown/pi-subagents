@@ -175,7 +175,8 @@ describe("ScheduleStore", () => {
     expect(() => store.add(makeJob())).toThrow(/no valid PID/);
   });
 
-  it("fails fast on an unreadable lock without unlinking it", () => {
+  // chmod 0o000 cannot make a file unreadable on Windows.
+  it.skipIf(process.platform === "win32")("fails fast on an unreadable lock without unlinking it", () => {
     const file = join(tmp, "s.json");
     const lockFile = file + ".lock";
     mkdirSync(lockFile);

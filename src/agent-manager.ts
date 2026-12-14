@@ -19,6 +19,7 @@ import { statSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { Model } from "@earendil-works/pi-ai";
 import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { AgentRecordEntryData } from "./agent-record-entry.js";
 import { resumeAgent, runAgent, type ToolActivity } from "./agent-runner.js";
 import { getAgentConfig } from "./agent-types.js";
 import { type ContextGuardState, resolveContextThresholds } from "./context-guard.js";
@@ -428,6 +429,15 @@ export class AgentManager {
   private cleanupInterval: ReturnType<typeof setInterval>;
   private onComplete?: OnAgentComplete;
   private onStart?: OnAgentStart;
+  /**
+   * The record changed in a way a later session must see if this process dies
+   * before the run settles: it entered the queue, left it by being stopped
+   * (which sends no completion), or its session exists and `record.sessionFile`
+   * is known — after session creation for a spawn, at start for a resume,
+   * which reuses its session, and when a foreground run that has its session is
+   * handed to the background.
+   */
+  private onCheckpoint?: OnAgentStart;
   private onCompact?: OnAgentCompact;
   private onUsage?: OnAgentUsage;
   private maxConcurrent: number;
@@ -818,9 +828,11 @@ export class AgentManager {
     onUsage?: OnAgentUsage,
     private getReservedTypeNames?: () => string[],
     pi?: ExtensionAPI,
+    onCheckpoint?: OnAgentStart,
   ) {
     this.onComplete = onComplete;
     this.onStart = onStart;
+    this.onCheckpoint = onCheckpoint;
     this.onCompact = onCompact;
     this.onUsage = onUsage;
     this.maxConcurrent = maxConcurrent;
@@ -1081,6 +1093,7 @@ export class AgentManager {
         start: () => this.launch(id, record, args, pool),
         release: () => release(),
       });
+      this.onCheckpoint?.(record);
       options.onQueued?.(id, this.queue.filter(e => e.pool === pool).length - 1);
       return id;
     }
@@ -1745,6 +1758,9 @@ export class AgentManager {
     record.blocking = false;
     record.isBackground = true;
     record.resultConsumed = false;
+    // Now a background run, so it gets the record a background spawn writes at
+    // session creation. Without a session yet, that creation still lies ahead.
+    if (record.session) this.onCheckpoint?.(record);
     // A freed foreground slot may have unblocked a queued blocking spawn.
     this.drainQueue();
     return true;
@@ -2023,6 +2039,7 @@ export class AgentManager {
     record.lastProgressAt = record.startedAt;
     this.acquireBackgroundSlot(record);
     this.onStart?.(record);
+    this.onCheckpoint?.(record);
 
     // Fresh abort controller so /agents stop and steering target THIS run rather
     // than the previous one's settled controller.
@@ -2301,6 +2318,8 @@ export class AgentManager {
     // Remove from queue if queued. No decrement — the slot was never taken —
     // and no onComplete, matching what a queued background abort has always
     // done; a blocking caller learns of the stop from its own tool result.
+    // The checkpoint saves the stop instead, or the record saved when it was
+    // queued would read as lost.
     if (record.status === "queued") {
       this.detachQueuedWork(id);
       this.detachParentAbort(record);
@@ -2380,8 +2399,54 @@ export class AgentManager {
       toolUses: record.toolUses,
       startedAt: record.startedAt,
     });
-    // Bound the memory a long session can accumulate. Oldest first, since the
-    // agent someone still wants to reach is the one they used most recently.
+    this.capTombstones();
+  }
+
+  /**
+   * Re-learn the names this session's saved agents held, from their
+   * `subagents:record` entries. Tombstones live in memory, so a reload or a
+   * restart starts without them, and `clearCompleted` drops them at every
+   * session boundary; this runs right after it, on the session now open. So
+   * `@explore` reaches the agent this session called that, its names stay
+   * reserved, and a reload changes neither. Claude Code likewise rebuilds its
+   * agent-name registry from the transcript when a session is resumed.
+   *
+   * An agent live in this process keeps its record instead. One without a
+   * handle or a session file has nothing to be reached by or to reopen. When
+   * two agents held the same name, the newer one keeps it.
+   */
+  restoreTombstones(entries: readonly AgentRecordEntryData[]): void {
+    const restorable = entries
+      .filter((entry) => entry.handle !== undefined && entry.sessionFile !== undefined && !this.agents.has(entry.id))
+      .map((entry) => ({ entry, at: entry.completedAt ?? entry.startedAt }))
+      .sort((a, b) => a.at - b.at);
+    for (const { entry, at } of restorable) {
+      const handle = entry.handle as string;
+      this.tombstones.set(handle, {
+        handle,
+        alias: entry.alias,
+        id: entry.id,
+        type: entry.type,
+        description: entry.description,
+        sessionFile: entry.sessionFile as string,
+        completedAt: at,
+        status: entry.status,
+        stopReason: entry.stopReason,
+        result: entry.result,
+        error: entry.error,
+        toolUses: 0,
+        startedAt: entry.startedAt,
+        worktreeLost: entry.worktreeLost,
+      });
+    }
+    this.capTombstones();
+  }
+
+  /**
+   * Bound the memory a long session can accumulate. Oldest first, since the
+   * agent someone still wants to reach is the one they used most recently.
+   */
+  private capTombstones(): void {
     while (this.tombstones.size > MAX_TOMBSTONES) {
       const oldest = [...this.tombstones.values()].reduce((a, b) => (a.completedAt <= b.completedAt ? a : b));
       this.tombstones.delete(oldest.handle);
@@ -2435,7 +2500,8 @@ export class AgentManager {
     // results the LLM has yet to read — it does not make the sweep partial in
     // the sense that matters here. A new session means new handles, or
     // `@explore` would silently reach an agent the user never started. Claude
-    // Code resets its registry on `/clear` for the same reason.
+    // Code resets its registry on `/clear` for the same reason. The session
+    // now open gets its own agents' names back from `restoreTombstones`.
     this.tombstones.clear();
   }
 

@@ -8,12 +8,14 @@
  * Claude Code's `local_workflow` task so the fields line up with what the
  * renderers already expect.
  *
- * The progress log is append-only and collapses by index (see `progress.ts`),
+ * The progress log holds each agent's latest entry, replaced in place, plus
+ * logs and phases in order, and collapses by index (see `progress.ts`),
  * so every derived counter here is recomputed from the log rather than
  * incremented as entries arrive — a re-emitted agent entry replaces its
  * predecessor, and adding its tokens on top would double-count them.
  */
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { escapeXml } from "../xml.js";
 import { collapse, elapsedMs, stats } from "./progress.js";
 /** `wf_` + hex, matching Claude Code's `^wf_[a-z0-9-]{6,}$` run ids. */
@@ -36,9 +38,11 @@ export function createWorkflowTask(init) {
         resumedFrom: init.resumedFrom,
         replayedCount: 0,
         workflowProgress: [],
+        agentSlots: new Map(),
         progressVersion: 0,
         agentCount: 0,
         doneCount: 0,
+        phaseLabel: "",
         totalTokens: 0,
         totalToolCalls: 0,
         logs: [],
@@ -58,10 +62,26 @@ export function createWorkflowTask(init) {
 export function updateWorkflowProgressBatch(task, entries) {
     if (entries.length === 0)
         return;
-    task.workflowProgress.push(...entries);
+    for (const entry of entries) {
+        // An agent's newer entry replaces its older one in place. Every reader goes
+        // through `collapse`, which keeps only the latest entry per index, so this
+        // loses nothing — and a running child's live counters, re-emitted on every
+        // tool and message, would otherwise grow the log (and the session entry it
+        // is persisted into) by one entry each.
+        const slot = entry.type === "workflow_agent" ? task.agentSlots.get(entry.index) : undefined;
+        if (slot !== undefined) {
+            task.workflowProgress[slot] = entry;
+            continue;
+        }
+        if (entry.type === "workflow_agent")
+            task.agentSlots.set(entry.index, task.workflowProgress.length);
+        task.workflowProgress.push(entry);
+    }
     task.progressVersion++;
-    const { agents, logs } = collapse(task.workflowProgress);
+    const collapsed = collapse(task.workflowProgress);
+    const { agents, logs } = collapsed;
     task.logs = logs;
+    task.phaseLabel = "";
     // `agentCount` is what the runtime has scheduled, which can lead what the log
     // has seen — never let a recompute walk it backwards.
     task.agentCount = Math.max(task.agentCount, agents.length);
@@ -121,6 +141,7 @@ export function completeWorkflowTask(task, result) {
     task.replayedCount = result.replayedCount;
     task.value = result.value;
     task.error = result.error;
+    task.failures = result.failures;
     task.endTime = Date.now();
 }
 /**
@@ -145,7 +166,23 @@ export function workflowResultText(task) {
     return JSON.stringify(task.value, null, 2);
 }
 /**
- * Resolve a `resumeFromRunId` against the runs this session has seen.
+ * Whether a run known only from its saved record can be resumed, and whether
+ * a resume would replay anything. Its journal is created by the first agent
+ * call that settles and sits in the OS temp dir, so a missing file means that
+ * nothing settled or that the file was cleared: either way a resume runs every
+ * agent live, which the tool's result already says. Only a run that never had
+ * a journal is refused, as a live one is. `reason` completes "cannot be
+ * resumed —".
+ */
+export function savedRunResumable(saved) {
+    if (saved.journalPath === undefined)
+        return { ok: false, reason: "it has no journal to resume from" };
+    return { ok: true, journalPath: saved.journalPath, replayable: existsSync(saved.journalPath) };
+}
+/**
+ * Resolve a `resumeFromRunId` against the runs this session has seen: the
+ * runs live in this process first, then the session's saved records of
+ * earlier ones (`saved`, latest per run), which outlast a reload or a restart.
  *
  * Same-session only, and deliberately so: the journal lives beside the
  * session's task files, and a run id from another session would silently find
@@ -153,13 +190,20 @@ export function workflowResultText(task) {
  * could not see through. An unknown id is an error rather than a cold start,
  * because a caller that asked to resume is expecting not to pay.
  */
-export function resolveResumeTarget(runId, tasks) {
+export function resolveResumeTarget(runId, tasks, saved = []) {
     const id = runId?.trim();
     if (id === undefined || id === "")
         return undefined;
     const prior = tasks.get(id);
     if (prior === undefined) {
-        const known = [...tasks.keys()];
+        const record = saved.find((entry) => entry.runId === id);
+        if (record !== undefined) {
+            const resumable = savedRunResumable(record);
+            if (!resumable.ok)
+                return { ok: false, message: `Workflow "${id}" cannot be resumed — ${resumable.reason}.` };
+            return { ok: true, runId: id, journalPath: resumable.journalPath, scriptPath: record.scriptPath ?? "" };
+        }
+        const known = [...new Set([...tasks.keys(), ...saved.map((entry) => entry.runId)])];
         return {
             ok: false,
             message: `No workflow run "${id}" in this session. ` +
@@ -201,6 +245,9 @@ export function formatWorkflowNotification(task, now = Date.now()) {
         `<status>${escapeXml(status)}</status>`,
         `<summary>Workflow "${escapeXml(task.workflowName ?? task.id)}" ${task.status} — ${totals.done}/${totals.total} agents${task.replayedCount > 0 ? `, ${task.replayedCount} replayed from ${escapeXml(task.resumedFrom ?? "an earlier run")}` : ""}</summary>`,
         `<result>${escapeXml(result.length > 4000 ? `${result.slice(0, 4000)}\n...(truncated)` : result)}</result>`,
+        // Compatible with Claude Code's: every failure line, capped, and absent
+        // when nothing failed.
+        task.failures?.length ? `<failures>${escapeXml(task.failures.join("\n").slice(0, 40_000))}</failures>` : null,
         `<usage><total_tokens>${task.totalTokens}</total_tokens><tool_uses>${task.totalToolCalls}</tool_uses><duration_ms>${elapsedMs(task, now)}</duration_ms></usage>`,
         `</task-notification>`,
     ].filter(Boolean).join("\n");

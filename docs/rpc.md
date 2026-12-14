@@ -1,6 +1,6 @@
 # Driving subagents from another extension
 
-Another pi extension can spawn a subagent, listen for subagent completion, read the result and stop the run — all over the `pi.events` bus, without importing this package directly. Eight request/reply channels (`subagents:rpc:ping`, `subagents:rpc:spawn`, `subagents:rpc:stop`, `subagents:rpc:consume`, `subagents:rpc:get`, `subagents:rpc:list`, `subagents:rpc:workflow_get`, `subagents:rpc:workflow_list`), the lifecycle events in README's [event table](../README.md#events), two workflow-run events (`subagents:workflow_started`, `subagents:workflow_settled`), and one in-process registry at `Symbol.for("pi-subagents:manager")`. This fork leaves out upstream's `subagents:rpc:steer`, `subagents:usage` and `subagents:disposed`.
+Another pi extension can spawn a subagent, listen for subagent completion, read the result, steer and stop the run — all over the `pi.events` bus, without importing this package directly. Nine request/reply channels (`subagents:rpc:ping`, `subagents:rpc:spawn`, `subagents:rpc:stop`, `subagents:rpc:consume`, `subagents:rpc:steer`, `subagents:rpc:get`, `subagents:rpc:list`, `subagents:rpc:workflow_get`, `subagents:rpc:workflow_list`), the lifecycle events in README's [event table](../README.md#events), two workflow-run events (`subagents:workflow_started`, `subagents:workflow_settled`), one per-message usage event (`subagents:usage`), one terminal `subagents:disposed`, and one in-process registry at `Symbol.for("pi-subagents:manager")`.
 
 The thing worth understanding up front is that **the bus is in-process.** Every "RPC" call here is a synchronous `pi.events.emit` into the same event loop, and every reply comes back the same way. That single fact explains most of what follows: why `signal` and the `on*` callbacks work on a spawn payload at all, why a `consume` fired inside a `subagents:completed` handler lands *before* the notification decision has been made, and why none of this survives a real process boundary.
 
@@ -8,7 +8,7 @@ For the channel list, the reply envelope, the per-channel snippets and the event
 
 ## The surface at a glance
 
-Everything goes through `pi.events`. The lifecycle events push one agent shape, `SubagentInfo` (`toSubagentInfo` in `src/subagent-info.ts`). `get` and `list` return the same shape on request. `spawn`, `consume` and `stop` act on an agent. A `SubagentWorkflow` run gets two lifecycle events of its own, carrying `WorkflowInfo` (`toWorkflowInfo` in `src/workflow-info.ts`); its live per-agent detail is pulled through `workflow_get`/`workflow_list`, never pushed. Every request gets its answer on its own `:reply:<requestId>` channel.
+Everything goes through `pi.events`. The lifecycle events push one agent shape, `SubagentInfo` (`toSubagentInfo` in `src/subagent-info.ts`). `get` and `list` return the same shape on request. `spawn`, `steer`, `consume` and `stop` act on an agent. A `SubagentWorkflow` run gets two lifecycle events of its own, carrying `WorkflowInfo` (`toWorkflowInfo` in `src/workflow-info.ts`); its live per-agent detail is pulled through `workflow_get`/`workflow_list`, never pushed. Every request gets its answer on its own `:reply:<requestId>` channel.
 
 ```mermaid
 flowchart LR
@@ -21,11 +21,12 @@ flowchart LR
     M["AgentManager<br/>top-level, nested, workflow records"]
     I["toSubagentInfo()"]
   end
-  C -- "subagents:rpc:ping / spawn / consume / stop / get / list /<br/>workflow_get / workflow_list" --> R
+  C -- "subagents:rpc:ping / spawn / steer / consume / stop / get / list /<br/>workflow_get / workflow_list" --> R
   R -- "subagents:rpc:CHANNEL:reply:REQUESTID<br/>{ success, data? } or { success: false, error }<br/>ping: { version: 2, features }" --> C
   R --> M
   M --> I
   I -- "subagents:created / started / completed /<br/>failed / steered / compacted" --> L
+  M -- "subagents:usage (per message)" --> L
   M -- "subagents:workflow_started / workflow_settled" --> L
 ```
 
@@ -112,11 +113,13 @@ Every failure reaches the caller as `{ success: false, error }`, where `error` i
 | `settleTimeoutMs must be a number of milliseconds` | stop handler — `settleTimeoutMs` is set but is not a finite number. Checked before the abort, so nothing is stopped |
 | `Agent is not running` | stop handler. The agent exists, has finished, and nothing below it is still running |
 | `Agent not found or still running` | consume handler |
+| `Steer message must be a non-empty string` | steer handler — `message` missing, not a string, or whitespace |
+| `Agent not found` / `Agent is owned by another agent or workflow` / `Agent is not running` | steer handler — same lookup, ownership guard and settled check as stop |
 
 Three things the table cannot show:
 
 - **The failure that is not an error.** With `worktreeIsolation` off project-wide, `isolation: "worktree"` is dropped by the `isWorktreeIsolationEnabled()` check in `AgentManager.startAgent` with no error, no note on the record, and a success envelope on the wire. Your agent runs in the main tree. If you asked for isolation because two agents were going to write the same files, they now collide and nothing told you.
-- **`data` is omitted** when a handler returns nothing, so a successful consume reply is a bare `{ success: true }` and `reply.data.anything` throws. A successful stop replies `{ success: true, data: { settled } }`; see [Stopping](#stopping).
+- **`data` is omitted** when a handler returns nothing, so a successful consume or steer reply is a bare `{ success: true }` and `reply.data.anything` throws. A successful stop replies `{ success: true, data: { settled } }`; see [Stopping](#stopping).
 - **`requestId` is not validated.** It is interpolated straight into the reply channel, so a caller that omits it gets its reply on the literal channel `subagents:rpc:spawn:reply:undefined` — where every other caller that omitted it is also listening. Send one, and send a unique one.
 
 ## Stopping
@@ -158,7 +161,7 @@ sequenceDiagram
 
 ## Ownership
 
-`isTopLevelAgent(record)` is `parentAgentId === undefined && workflowId === undefined` (`src/agent-manager.ts`). `subagents:rpc:stop` enforces it through one shared check (`assertOwned` in `src/cross-extension-rpc.ts`): a nested or workflow agent belongs to an agent or workflow that is *waiting on it*, and stopping it behind that owner's back makes the owner's step fail. The check matters in practice: the lifecycle events and `subagents:rpc:list` expose every agent's id, nested and workflow ones included, so a caller can name an agent it does not own. Reads (`get`, `list`) have no check.
+`isTopLevelAgent(record)` is `parentAgentId === undefined && workflowId === undefined` (`src/agent-manager.ts`). `subagents:rpc:stop` and `subagents:rpc:steer` enforce it through one shared check (`assertOwned` in `src/cross-extension-rpc.ts`): a nested or workflow agent belongs to an agent or workflow that is *waiting on it*, and stopping or redirecting it behind that owner's back makes the owner's step fail. The check matters in practice: the lifecycle events and `subagents:rpc:list` expose every agent's id, nested and workflow ones included, so a caller can name an agent it does not own. Reads (`get`, `list`) have no check.
 
 Two asymmetries to know about, stated as they are:
 
@@ -174,18 +177,18 @@ flowchart TB
   subgraph top["Top-level agent: isTopLevelAgent true"]
     T1["lifecycle events"]
     T2["get / list"]
-    T3["stop / consume"]
+    T3["stop / steer / consume"]
     T4["completion notification, subagents:record entry, widget"]
   end
   subgraph owned["Owned agent: parentAgentId or workflowId set"]
     O1["lifecycle events, with owner fields"]
     O2["get / list, with owner fields"]
-    O3["stop: refused by assertOwned"]
+    O3["stop / steer: refused by assertOwned"]
     O4["no notification, no subagents:record, no widget row"]
   end
 ```
 
-A Work-launched agent is reported by identity only: its lifecycle events and `get`/`list` snapshots carry `id`, `launchKey`, `parentSessionId`, `invocationId`, `childSessionId`, `work` and `status` (plus `type` and `description` on `created`, `started` and `compacted`), never its result, error, spend or steer text (`toPublicAgentInfo`, `src/subagent-info.ts`).
+**`subagents:disposed` is the last event of a session.** It is emitted at the end of this extension's `session_shutdown`, after every agent is stopped and every child session has shut down, so no `subagents:usage` can follow it. A listener gets only its synchronous prefix on quit: `pi.events.emit` does not await listeners, and pi calls `process.exit` once the shutdown handlers return. Flush with `writeFileSync`, not `fs.promises`. Fields, and the other events, are in README's [event table](../README.md#events).
 
 **Read a finished agent's report from the final event.** `subagents:completed` and `subagents:failed` carry the shared [agent fields](../README.md#agent-fields). A caller that spawned with `options.structuredOutput` reads the validated report from `structuredJson` and the session file path from `sessionFile`, without the registry. Both are left out when there is no value: `structuredJson` when no schema was passed or no valid report was produced, `sessionFile` when the session was not saved to disk. `structuredJson` is JSON text; `JSON.parse` it.
 
@@ -226,11 +229,21 @@ Fire-and-forget is the intended use: the reply carries nothing to act on, and th
 
 Consumption is not terminal. An `@handle` steer un-consumes the record (the mention handler, `src/index.ts`) because the agent's reply to that message still needs relaying. A background resume (`AgentManager.resume`) does too, because the record is starting a new run, and so does handing a foreground agent to the background (`AgentManager.sendToBackground`), because its result now has to reach the parent as a notification.
 
-One related thing that lives nowhere else: on every top-level settle, pi-subagents writes a session entry — not an event — via `pi.appendEntry("subagents:record", …)` (the manager's completion callback, `src/index.ts`), carrying `id`, `type`, `description`, `status`, `result`, `error`, `startedAt` and `completedAt`. It exists for cross-extension history reconstruction. It is append-only history, not something to react to.
+One related thing that lives nowhere else: on every top-level settle, pi-subagents writes a session entry — not an event — via `pi.appendEntry("subagents:record", …)` (the manager's completion callback, `src/index.ts`, and the Agent tool's foreground `resume` branch, which settles inline without that callback; the shape is `AgentRecordEntryData` in `src/agent-record-entry.ts`), carrying `id`, `type`, `description`, `status`, `result`, `error`, `startedAt` and `completedAt`, plus `sessionFile`, `outputFile` (its `.output` transcript), `handle` and `alias` when the agent has them, `background: true` when it ran in the background, and `worktreeLost: true` when its work lived in a worktree that has since been removed. `get_subagent_result` answers from it once the live record is gone, by id or by the entry's handle or alias. `Agent({ resume })` reopens the agent's session from its id, and the entry also serves cross-extension history reconstruction. A top-level background agent also writes one when it is queued for a slot, with `status: "queued"`, when its session is created, with `status: "running"`, and when it is stopped while still queued; its settle entry supersedes them, so read the latest entry for an id. A `queued` or `running` entry of a background agent with no live agent behind it, or a `stopped` one with `stopReason: "session_end"` (stopped by the session shutting down, not the user), marks an agent the previous session lost. The next session tells the model about it with the first prompt, in a `subagent-notification` message whose `details` carry `lostWork: true` and name its id. Once that message is in the session, after the entry, it is not repeated. Session start also rebuilds the `@handle` names from these entries, so a reload or a restart does not change what a name reaches. It is append-only history, not something to react to.
+
+A `SubagentWorkflow` run writes its own entry the same way, `pi.appendEntry("subagents:workflow-run", …)` (`WorkflowRunEntryData` in `src/workflow/entry.ts`): once when it starts, with `status: "running"`, and again when it settles. It carries `runId`, `name`, `status`, `startTime`, `endTime`, `scriptPath` and `journalPath`, plus the same `stopReason: "session_end"` as above, with `status: "killed"` where an agent's would be `stopped`. A lost run is reported the same way. `resumeFromRunId` finds a run from it once the run is no longer in memory. It is separate from `subagents:workflow`, the result card a flag-launched run renders through.
+
+## Steering a running agent
+
+`subagents:rpc:steer` `{ requestId, agentId, message }` delivers `message` into a running or queued agent's conversation, the bus-side half of the `steer_subagent` tool. It exists for the caller that spawned an agent over the bus and then learns something that agent needs mid-run — a second CI failure on the head it is already fixing, a review that landed while it works — and would otherwise have to choose between spawning a duplicate agent for the same work and dropping the fact.
+
+It takes an id only, enforces the same top-level ownership guard as stop, and answers `Agent is not running` for a record that has settled. A message queued before the agent's session exists is flushed when the session is created, exactly as the tool's steer is. A successful steer emits `subagents:steered` with the agent fields plus `message`, as every steer path does. An older build has no handler and the request times out on your side: check `features.includes("steer")` on the `ping` reply first, or give it a timeout and treat expiry as "not available here".
 
 ## Reading agent state
 
 `subagents:rpc:get` `{ requestId, agentId }` replies `{ agent }`. `subagents:rpc:list` `{ requestId }` replies `{ agents }`. Both return the [agent fields](../README.md#agent-fields) the lifecycle events carry, built by the same `toSubagentInfo` (`src/subagent-info.ts`). Use them when your extension loaded after the events it needed had already fired. Detect them with `features.includes("get")` / `"list"` on the `ping` reply.
+
+`get` also answers for an agent no longer in memory: evicted after it finished, or from before a `/reload` or a restart. It reads the agent's latest `subagents:record` entry on the session's branch and replies with `saved: true`. An agent the previous session lost reads as `stopped` with `stopReason: "session_end"`, as it does for the model. `list` stays in-memory only. Detect the fallback with `features.includes("saved-records")`.
 
 `list` returns every agent the manager holds, in any status, nested and workflow agents included. Filter on `status`, `parentAgentId` and `workflowId` yourself.
 
@@ -253,14 +266,29 @@ stateDiagram-v2
   end note
 ```
 
-**`notificationPending: true`**: a finished top-level background agent's completion message has not reached the parent yet (`isNotificationPending` in the `session_start` RPC wiring, `src/index.ts`). In this fork the message waits in one of these places:
+**`notificationPending: true`**: a finished top-level agent's completion message has not reached the parent yet (`isNotificationPending` in the `session_start` RPC wiring, `src/index.ts`). The message waits in one of three places:
 
-- the durable notification ledger (`pendingNotificationIds`), until the parent is idle and the wake is claimed
+- the completion outbox: 200 ms if the parent is idle, until `turn_end` if it is busy, and through an Esc
 - a `group` waiting for the agent's siblings, up to 30 s
-- a parallel batch whose turn has not ended yet
-- a snapshot persistence retry
+- a `group` spawn whose turn has not ended yet
 
-When the message is sent, it starts a parent turn. So while it waits, `hasRunning()` is false and every `status` reads `completed`, yet a turn is still coming. That is the race in [#103](https://github.com/tintinweb/pi-subagents/issues/103). The field is never set on nested or workflow agents, or on one whose result was consumed.
+When the message is sent, it starts a parent turn. So while it waits, `hasRunning()` is false and every `status` reads `completed`, yet a turn is still coming. That is the race in [#103](https://github.com/tintinweb/pi-subagents/issues/103). The field is never set once the result has been read (a read result gets no message), or on nested and workflow agents.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Running
+  Running --> Waiting: finishes with isBackground true, result not yet read
+  Running --> Done: finishes without isBackground (foreground, or an RPC spawn that left it unset), or is nested
+  Waiting --> Delivered: completion message sent to the parent
+  Waiting --> Read: consume, or get_subagent_result
+  Delivered --> [*]
+  Read --> [*]
+  Done --> [*]
+  note right of Waiting
+    notificationPending is true only here.
+    outbox.has, groupJoin.isHolding, or turnGroupSpawns.
+  end note
+```
 
 The two fields are independent: a stopped background agent can have both set at once. An agent is idle when its `status` is final and neither field is set. The check to run before injecting your own prompt, with `agents` from a `list` reply:
 
@@ -274,7 +302,7 @@ const active = agents.some((a) =>
 
 A `SubagentWorkflow` run is not an agent, so it has its own two events and two channels, carrying `WorkflowInfo` (`toWorkflowInfo`, `src/workflow-info.ts`), not `SubagentInfo`.
 
-`subagents:workflow_started` fires once, before the first agent; `subagents:workflow_settled` fires once, when the run completes, fails or is stopped (`status` is `completed`, `failed` or `killed`, with `error` on failure). Both carry the run summary — `id` (`wf_…`), `name`, `status`, `startedAt`/`completedAt`, `durationMs`, `agentCount`, `doneCount`, `failedCount`, `totalTokens`, `totalToolCalls`, `phaseLabel`, and `description`/`toolCallId` when present. The run's child agents are separate: they ride the ordinary agent-lifecycle events with `workflowId` set.
+`subagents:workflow_started` fires once, before the first agent; `subagents:workflow_settled` fires once, when the run completes, fails or is stopped (`status` is `completed`, `failed` or `killed`, with `error`/`failures` on failure). Both carry the run summary — `id` (`wf_…`), `name`, `status`, `startedAt`/`completedAt`, `durationMs`, `agentCount`, `doneCount`, `failedCount`, `totalTokens`, `totalToolCalls`, `phaseLabel`, and `description`/`toolCallId` when present. The run's child agents are separate: they ride the ordinary agent-lifecycle events with `workflowId` set.
 
 `subagents:workflow_settled` also carries `result`: the script's return value as returned (object, array or primitive), with no truncation and no `JSON.parse` needed. It is left out when the run failed, was stopped, or returned nothing. It is a copy, so mutating it never affects the run or its notification; listeners of one event share the same payload. `workflow_get` returns it too, for a listener that bound late; `workflow_started` and the `workflow_list` summaries never carry it.
 
@@ -303,7 +331,7 @@ pi.events.emit("subagents:rpc:workflow_list", { requestId });
 // reply data: { workflows: WorkflowInfo[] }  — summaries only, no agents[] or result
 ```
 
-`workflow_get` on an unknown id replies `{ success: false, error: "Workflow not found" }`. Both are reads with no ownership check — a run is top-level. `WorkflowAgentInfo` is a fixed public subset of the internal entry: the churn-prone fields the dialog uses (`lastProgressAt`, `promptPreview`, `attempt`, …) and the runtime's internal `wf-agent-N` handle are not exposed, and `model` is the effective model once the child's session reports one. Its `recordId` is the join back to that child's own agent-lifecycle events (their `id`), so an observer can pair the per-agent snapshot with the live `subagents:usage` / `completed` stream. Detect the surface with `features.includes("workflow-events")` / `"workflow-get"` / `"workflow-list"` / `"workflow-result"` / `"workflow-args"` / `"workflow-logs"` on the `ping` reply. A new log line bumps `version`, so a poller can skip a reply whose `version` it has already rendered. A settled run stays in `list` and `get` for the rest of the session — runs are evicted only at session shutdown, unlike agent records, which are swept about ten minutes after they finish.
+`workflow_get` on an unknown id replies `{ success: false, error: "Workflow not found" }`. Both are reads with no ownership check — a run is top-level. `WorkflowAgentInfo` is a fixed public subset of the internal entry: the churn-prone fields the dialog uses (`lastProgressAt`, `promptPreview`, `attempt`, …) and the runtime's internal `wf-agent-N` handle are not exposed, and `model` is the effective model once the child's session reports one. Its `recordId` is the join back to that child's own agent-lifecycle events (their `id`), so an observer can pair the per-agent snapshot with the live `subagents:usage` / `completed` stream. Detect the surface with `features.includes("workflow-events")` / `"workflow-get"` / `"workflow-list"` / `"workflow-result"` / `"workflow-args"` / `"workflow-logs"` on the `ping` reply. A new log line bumps `version`, so a poller can skip a reply whose `version` it has already rendered. A settled run stays in `list` and `get` for the rest of the session — runs are evicted only at session shutdown, unlike agent records, which are swept about ten minutes after they finish. After a `/reload` or a restart, `workflow_get` still answers for a `SubagentWorkflow` run of this session from its `subagents:workflow-run` record, with `saved: true`; a run the previous session lost reads as `killed` with `stopReason: "session_end"`. `workflow_list` lists only the runs in memory.
 
 ## The manager registry
 
@@ -329,6 +357,7 @@ Everything added since kept version `2`, because each addition left existing cal
 | Feature | Means |
 |---|---|
 | `consume` | `subagents:rpc:consume` exists |
+| `steer` | `subagents:rpc:steer` exists |
 | `get`, `list` | `subagents:rpc:get` and `subagents:rpc:list` exist |
 | `owned-lifecycle` | The lifecycle events fire for nested and workflow agents too |
 | `stop-settles` | The stop reply waits for the work to stop, returns `{ settled }`, and accepts `settleTimeoutMs` |
@@ -339,6 +368,7 @@ Everything added since kept version `2`, because each addition left existing cal
 | `workflow-result` | `subagents:workflow_settled` and `workflow_get` carry the script's return value as `result` |
 | `workflow-args` | `subagents:workflow_started` and `workflow_get` carry the call's `args` |
 | `workflow-logs` | `workflow_get` returns the script's `log()` lines as `logs` |
+| `saved-records` | `get` and `workflow_get` answer from the session's saved records once an agent or run is no longer in memory (`saved: true`), and both carry `stopReason` |
 
 Check with `features.includes(...)`. Entries are only ever added, so a feature present today stays present. A reply without `features` comes from an older build. Model scope and stop's ownership check are older than `features` and have no entry.
 
@@ -358,7 +388,7 @@ This document has no test of its own, so it is worth knowing which claims are ac
 
 | Test | Level | Pins |
 |---|---|---|
-| `test/cross-extension-rpc.test.ts` | Mocked `SpawnCapable` / `WorkflowReader` | Envelope shape, per-channel error strings (including `workflow_get`'s), the `features` list, `workflow_get`/`workflow_list` replies, model resolution and scope enforcement |
+| `test/cross-extension-rpc.test.ts` | Mocked `SpawnCapable` / `WorkflowReader` | Envelope shape, per-channel error strings (including steer's and `workflow_get`'s), the `features` list, `workflow_get`/`workflow_list` replies, model resolution and scope enforcement |
 | `test/workflow-info.test.ts` | Pure builder | The `WorkflowInfo` / `WorkflowDetail` field sets, omit-not-`undefined`, the `WorkflowAgentInfo` whitelist |
 | `test/rpc-lifecycle-gating.test.ts` | Real extension factory | Nothing wired at factory time, everything once at `session_start`, and live widget activity for RPC spawns ([#142](https://github.com/tintinweb/pi-subagents/issues/142)/[#181](https://github.com/tintinweb/pi-subagents/pull/181)) |
 | `test/rpc-result-consumption.test.ts` | Real delivery path | The notification firing, and not firing, around `consume` |

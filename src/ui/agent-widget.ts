@@ -232,7 +232,7 @@ export function formatTurns(turnCount: number, maxTurns?: number | null): string
   return maxTurns != null ? `↻${turnCount}≤${maxTurns}` : `↻${turnCount}`;
 }
 
-/** Format milliseconds as human-readable duration. */
+/** `763.0s`: a duration in text the model reads. Screens use `formatElapsed`. */
 export function formatMs(ms: number): string {
   if (ms >= 3_600_000) return `${(ms / 3_600_000).toFixed(1)}h`;
   if (ms >= 60_000) return `${(ms / 60_000).toFixed(1)}m`;
@@ -317,7 +317,7 @@ export function formatAgentMetrics(parts: AgentMetricParts, widths: AgentMetricW
   return columns.filter(Boolean).join(" · ");
 }
 
-/** Format duration from start/completed timestamps. */
+/** `763.0s`, or `763.0s (running)`: a run's duration in text the model reads. */
 export function formatDuration(startedAt: number, completedAt?: number): string {
   if (completedAt) return formatMs(completedAt - startedAt);
   return `${formatMs(Date.now() - startedAt)} (running)`;

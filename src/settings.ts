@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { NO_FALLBACK } from "./agent-types.js";
 import { projectReadScopes } from "./project-scope.js";
-import type { AgentMentionMode, CacheRetentionSetting, JoinMode, ViewerMarkdownMode, WidgetMode } from "./types.js";
+import type { AgentMentionMode, CacheRetentionSetting, JoinMode, SessionLayout, ViewerMarkdownMode, WidgetMode } from "./types.js";
 
 export interface SubagentsSettings {
   maxConcurrent?: number;
@@ -186,10 +186,19 @@ export interface SubagentsSettings {
    * Defaults to `true`. Per-agent `persist_session:` frontmatter overrides it
    * in both directions. Turning it off restores the previous behaviour, where
    * a handle stops resolving roughly ten minutes after the agent finishes and
-   * mentioning it starts a fresh run instead. Persisted sessions also appear
-   * nested under the spawning session in pi's `/resume`.
+   * mentioning it starts a fresh run instead. Where the sessions go is
+   * `sessionLayout`.
    */
   rememberAgents?: boolean;
+  /**
+   * Where a persisted subagent's session file is created. Defaults to
+   * `per-parent`: a folder named after the spawning session's id, beside that
+   * session, so `pi --continue`, `/resume` and id lookup list only the user's
+   * own conversations. `flat` creates it in pi's own session folder for the
+   * agent's cwd, as before, which is normally beside the spawning session.
+   * An agent's `session_dir:` frontmatter wins over both.
+   */
+  sessionLayout?: SessionLayout;
   /**
    * Prompt-cache retention for subagent model calls: `none`, `short` (5 min on
    * Anthropic) or `long` (1 hour). Defaults to `inherit`, which leaves pi's
@@ -395,6 +404,7 @@ export interface SettingsAppliers {
   setFleetView: (b: boolean) => void;
   setAgentMentions: (mode: AgentMentionMode) => void;
   setRememberAgents: (b: boolean) => void;
+  setSessionLayout: (layout: SessionLayout) => void;
   setCacheRetention: (v: CacheRetentionSetting) => void;
   setWidgetMode: (mode: WidgetMode) => void;
   setOutputTranscript: (b: boolean) => void;
@@ -419,6 +429,7 @@ const VALID_WIDGET_MODES: ReadonlySet<string> = new Set<WidgetMode>(["all", "bac
 const VALID_VIEWER_MARKDOWN_MODES: ReadonlySet<string> = new Set<ViewerMarkdownMode>(["off", "assistant", "all"]);
 const VALID_AGENT_MENTION_MODES: ReadonlySet<string> = new Set<AgentMentionMode>(["model", "direct", "off"]);
 const VALID_CACHE_RETENTIONS: ReadonlySet<string> = new Set<CacheRetentionSetting>(["inherit", "none", "short", "long"]);
+const VALID_SESSION_LAYOUTS: ReadonlySet<string> = new Set<SessionLayout>(["per-parent", "flat"]);
 
 // Sanity ceilings — prevent hand-edited configs from asking for values that
 // make no operational sense (e.g. 1e6 concurrent subagents). Permissive enough
@@ -430,6 +441,69 @@ const HEADLESS_WAIT_MINUTES_CEILING = 24 * 60;
 const SUBAGENT_DEPTH_CEILING = 16;
 /** 24h. Past this a "deadline" is indistinguishable from none, and reads as a typo. */
 const DEADLINE_MS_CEILING = 24 * 60 * 60_000;
+
+
+/** The settings typed as whole numbers. */
+export type NumericSettingKey =
+  | "maxConcurrent" | "maxConcurrentForeground"
+  | "defaultMaxTurns" | "graceTurns" | "headlessWaitMinutes" | "maxSubagentDepth";
+
+export interface NumericBounds { min: number; max: number }
+
+/** The accepted range of each number setting, inclusive. */
+export const NUMERIC_SETTING_BOUNDS: Readonly<Record<NumericSettingKey, NumericBounds>> = {
+  maxConcurrent: { min: 1, max: MAX_CONCURRENT_CEILING },
+  maxConcurrentForeground: { min: 0, max: MAX_CONCURRENT_CEILING },
+  defaultMaxTurns: { min: 0, max: MAX_TURNS_CEILING },
+  graceTurns: { min: 1, max: GRACE_TURNS_CEILING },
+  headlessWaitMinutes: { min: 0, max: HEADLESS_WAIT_MINUTES_CEILING },
+  maxSubagentDepth: { min: 0, max: SUBAGENT_DEPTH_CEILING },
+};
+
+/** A typed `/agents` Settings row: its id is the setting it writes. */
+export const isNumericSettingKey = (id: string): id is NumericSettingKey => Object.hasOwn(NUMERIC_SETTING_BOUNDS, id);
+
+/**
+ * The value each setting has when no settings file sets it. `undefined` marks
+ * one that is unset by default. `runDeadlineMs` omitted means unlimited;
+ * `waitCeilingMs` omitted means the five-minute code default.
+ */
+export const SETTING_DEFAULTS: { readonly [K in keyof Required<SubagentsSettings>]: SubagentsSettings[K] } = {
+  maxConcurrent: 10,
+  maxConcurrentForeground: 0,
+  defaultMaxTurns: 0,
+  contextWarnPercent: undefined,
+  contextStopPercent: undefined,
+  graceTurns: 5,
+  runDeadlineMs: undefined,
+  waitCeilingMs: undefined,
+  headlessWaitMinutes: 0,
+  defaultJoinMode: "smart",
+  backgroundByDefault: true,
+  schedulingEnabled: true,
+  scopeModels: false,
+  strictAgentFiles: false,
+  disableDefaultAgents: false,
+  toolDescriptionMode: "full",
+  fleetView: true,
+  agentMentions: "model",
+  rememberAgents: true,
+  sessionLayout: "per-parent",
+  cacheRetention: "inherit",
+  widgetMode: "background",
+  outputTranscript: true,
+  worktreeIsolation: true,
+  workflowsEnabled: undefined,
+  maxSubagentDepth: 2,
+  fallbackSubagent: undefined,
+  reportUsage: false,
+  showCost: false,
+  showModel: false,
+  viewerMarkdown: "assistant",
+  packageAgents: undefined,
+  packageWorkflows: undefined,
+};
+
 
 /**
  * Normalize a package gate: a boolean passes through, an array is trimmed to its
@@ -552,6 +626,9 @@ function sanitize(raw: unknown): SubagentsSettings {
   }
   if (typeof r.rememberAgents === "boolean") {
     out.rememberAgents = r.rememberAgents;
+  }
+  if (typeof r.sessionLayout === "string" && VALID_SESSION_LAYOUTS.has(r.sessionLayout)) {
+    out.sessionLayout = r.sessionLayout as SessionLayout;
   }
   if (typeof r.cacheRetention === "string" && VALID_CACHE_RETENTIONS.has(r.cacheRetention)) {
     out.cacheRetention = r.cacheRetention as CacheRetentionSetting;
@@ -681,6 +758,7 @@ export function applySettings(s: SubagentsSettings, appliers: SettingsAppliers):
   if (typeof s.fleetView === "boolean") appliers.setFleetView(s.fleetView);
   if (s.agentMentions) appliers.setAgentMentions(s.agentMentions);
   if (typeof s.rememberAgents === "boolean") appliers.setRememberAgents(s.rememberAgents);
+  if (s.sessionLayout) appliers.setSessionLayout(s.sessionLayout);
   if (s.cacheRetention) appliers.setCacheRetention(s.cacheRetention);
   if (s.widgetMode) appliers.setWidgetMode(s.widgetMode);
   if (typeof s.outputTranscript === "boolean") appliers.setOutputTranscript(s.outputTranscript);

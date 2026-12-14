@@ -9,7 +9,8 @@ import { Input, Markdown, matchesKey, ScrollView, stripTerminalSequences, trunca
 import { renderAgentName } from "../agent-color.js";
 import { extractText } from "../context.js";
 import { getLifetimeCost, getLifetimeTotal, getSessionContextPercent } from "../usage.js";
-import { buildInvocationTags, describeActivity, fgPreservingNestedStyles, formatCost, formatDuration, formatSessionTokens, getPromptModeLabel } from "./agent-widget.js";
+import { formatElapsed } from "../workflow/progress.js";
+import { buildInvocationTags, describeActivity, fgPreservingNestedStyles, formatCost, formatSessionTokens, getPromptModeLabel } from "./agent-widget.js";
 import { createViewerKeys } from "./viewer-keys.js";
 /** Base lines consumed by chrome: top border + header + header sep + footer sep + footer + bottom border. */
 const CHROME_LINES_BASE = 6;
@@ -541,7 +542,9 @@ export class ConversationViewer {
                 : this.record.status === "error"
                     ? th.fg("error", "✗")
                     : th.fg("dim", "○");
-        const duration = formatDuration(this.record.startedAt, this.record.completedAt);
+        const elapsed = formatElapsed((this.record.completedAt ?? Date.now()) - this.record.startedAt);
+        // The header shows status only as an icon, so a live clock says so in words.
+        const duration = this.record.completedAt ? elapsed : `${elapsed} (running)`;
         const headerParts = [duration];
         const toolUses = this.activity?.toolUses ?? this.record.toolUses;
         if (toolUses > 0)
@@ -882,6 +885,9 @@ export class ConversationViewer {
             lines.push("");
             lines.push(truncateToWidth(th.fg("accent", "▍ ") + th.fg("dim", act), width));
         }
-        return lines.map(l => truncateToWidth(l, width));
+        // Only clamp what actually overflows: `truncateToWidth` takes a slow,
+        // character-by-character path for any line carrying an escape sequence, and
+        // a tool block's rows are already rendered at this width by its component.
+        return lines.map(l => (visibleWidth(l) > width ? truncateToWidth(l, width) : l));
     }
 }

@@ -13,6 +13,7 @@ const VALID_WIDGET_MODES = new Set(["all", "background", "off"]);
 const VALID_VIEWER_MARKDOWN_MODES = new Set(["off", "assistant", "all"]);
 const VALID_AGENT_MENTION_MODES = new Set(["model", "direct", "off"]);
 const VALID_CACHE_RETENTIONS = new Set(["inherit", "none", "short", "long"]);
+const VALID_SESSION_LAYOUTS = new Set(["per-parent", "flat"]);
 // Sanity ceilings — prevent hand-edited configs from asking for values that
 // make no operational sense (e.g. 1e6 concurrent subagents). Permissive enough
 // that any realistic power-user setting passes through.
@@ -23,6 +24,57 @@ const HEADLESS_WAIT_MINUTES_CEILING = 24 * 60;
 const SUBAGENT_DEPTH_CEILING = 16;
 /** 24h. Past this a "deadline" is indistinguishable from none, and reads as a typo. */
 const DEADLINE_MS_CEILING = 24 * 60 * 60_000;
+/** The accepted range of each number setting, inclusive. */
+export const NUMERIC_SETTING_BOUNDS = {
+    maxConcurrent: { min: 1, max: MAX_CONCURRENT_CEILING },
+    maxConcurrentForeground: { min: 0, max: MAX_CONCURRENT_CEILING },
+    defaultMaxTurns: { min: 0, max: MAX_TURNS_CEILING },
+    graceTurns: { min: 1, max: GRACE_TURNS_CEILING },
+    headlessWaitMinutes: { min: 0, max: HEADLESS_WAIT_MINUTES_CEILING },
+    maxSubagentDepth: { min: 0, max: SUBAGENT_DEPTH_CEILING },
+};
+/** A typed `/agents` Settings row: its id is the setting it writes. */
+export const isNumericSettingKey = (id) => Object.hasOwn(NUMERIC_SETTING_BOUNDS, id);
+/**
+ * The value each setting has when no settings file sets it. `undefined` marks
+ * one that is unset by default. `runDeadlineMs` omitted means unlimited;
+ * `waitCeilingMs` omitted means the five-minute code default.
+ */
+export const SETTING_DEFAULTS = {
+    maxConcurrent: 10,
+    maxConcurrentForeground: 0,
+    defaultMaxTurns: 0,
+    contextWarnPercent: undefined,
+    contextStopPercent: undefined,
+    graceTurns: 5,
+    runDeadlineMs: undefined,
+    waitCeilingMs: undefined,
+    headlessWaitMinutes: 0,
+    defaultJoinMode: "smart",
+    backgroundByDefault: true,
+    schedulingEnabled: true,
+    scopeModels: false,
+    strictAgentFiles: false,
+    disableDefaultAgents: false,
+    toolDescriptionMode: "full",
+    fleetView: true,
+    agentMentions: "model",
+    rememberAgents: true,
+    sessionLayout: "per-parent",
+    cacheRetention: "inherit",
+    widgetMode: "background",
+    outputTranscript: true,
+    worktreeIsolation: true,
+    workflowsEnabled: undefined,
+    maxSubagentDepth: 2,
+    fallbackSubagent: undefined,
+    reportUsage: false,
+    showCost: false,
+    showModel: false,
+    viewerMarkdown: "assistant",
+    packageAgents: undefined,
+    packageWorkflows: undefined,
+};
 /**
  * Normalize a package gate: a boolean passes through, an array is trimmed to its
  * non-empty string entries, a bare string becomes a one-entry allowlist, and
@@ -132,6 +184,9 @@ function sanitize(raw) {
     }
     if (typeof r.rememberAgents === "boolean") {
         out.rememberAgents = r.rememberAgents;
+    }
+    if (typeof r.sessionLayout === "string" && VALID_SESSION_LAYOUTS.has(r.sessionLayout)) {
+        out.sessionLayout = r.sessionLayout;
     }
     if (typeof r.cacheRetention === "string" && VALID_CACHE_RETENTIONS.has(r.cacheRetention)) {
         out.cacheRetention = r.cacheRetention;
@@ -279,6 +334,8 @@ export function applySettings(s, appliers) {
         appliers.setAgentMentions(s.agentMentions);
     if (typeof s.rememberAgents === "boolean")
         appliers.setRememberAgents(s.rememberAgents);
+    if (s.sessionLayout)
+        appliers.setSessionLayout(s.sessionLayout);
     if (s.cacheRetention)
         appliers.setCacheRetention(s.cacheRetention);
     if (s.widgetMode)

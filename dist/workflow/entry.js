@@ -1,5 +1,7 @@
 /**
- * entry.ts — what a finished workflow leaves behind in the session transcript.
+ * entry.ts — what a workflow leaves behind in the session transcript: the card
+ * a flag-launched run renders through, and the run record a `SubagentWorkflow`
+ * run is found by after a reload or a restart ({@link WORKFLOW_RUN_ENTRY_TYPE}).
  *
  * A workflow started from `--subagents-workflow-file` has no tool call to hang
  * its result card on, so it appends a custom session entry instead. That entry
@@ -12,6 +14,7 @@
  * lives in `ui/workflow-card.ts` (`renderWorkflowEntryCard`), so the shape a
  * session file stores does not depend on the code that draws it.
  */
+import { latestEntriesById, unnotifiedLatestEntries } from "../agent-record-entry.js";
 /** `customType` of the session entry a flag-launched workflow renders through. */
 export const WORKFLOW_ENTRY_TYPE = "subagents:workflow";
 /** Snapshot a settled task for {@link WORKFLOW_ENTRY_TYPE}. */
@@ -26,4 +29,46 @@ export function workflowEntryData(task) {
         totalTokens: task.totalTokens,
         ...(task.meta !== undefined ? { meta: task.meta } : {}),
     };
+}
+/**
+ * `customType` of the record a `SubagentWorkflow` run leaves in the session:
+ * once when it starts, with `status: "running"`, and again when it settles. A
+ * reload or a restart forgets the in-memory run, so this is what lets
+ * `resumeFromRunId` find it afterwards, and what tells the next session about
+ * a run that never settled. Separate from {@link WORKFLOW_ENTRY_TYPE}, whose
+ * entries each draw a result card.
+ */
+export const WORKFLOW_RUN_ENTRY_TYPE = "subagents:workflow-run";
+/** Snapshot a run for {@link WORKFLOW_RUN_ENTRY_TYPE}. */
+export function workflowRunEntryData(task) {
+    return {
+        runId: task.id,
+        name: task.workflowName ?? task.id,
+        status: task.status,
+        startTime: task.startTime,
+        endTime: task.endTime,
+        scriptPath: task.scriptPath,
+        journalPath: task.journalPath,
+        stopReason: task.stopReason,
+    };
+}
+function isWorkflowRunEntryData(data) {
+    if (typeof data !== "object" || data === null)
+        return false;
+    const { runId, name, status, startTime } = data;
+    return typeof runId === "string" && typeof name === "string" && typeof status === "string" && typeof startTime === "number";
+}
+/** The latest saved record of each run on the branch, oldest run first. */
+export function latestWorkflowRunEntries(entries) {
+    return latestEntriesById(entries, WORKFLOW_RUN_ENTRY_TYPE, isWorkflowRunEntryData, (data) => data.runId);
+}
+/**
+ * Runs a previous session lost: the latest record says `running`, or `killed`
+ * by the session ending, the run is not live in this process, and no notice
+ * in the session after that record told the model. The same rule as
+ * `findLostAgentEntries`; a user's kill is not a loss.
+ */
+export function findLostWorkflowRuns(entries, isLive) {
+    return unnotifiedLatestEntries(entries, WORKFLOW_RUN_ENTRY_TYPE, isWorkflowRunEntryData, (data) => data.runId).filter((data) => (data.status === "running" || (data.status === "killed" && data.stopReason === "session_end")) &&
+        !isLive(data.runId));
 }

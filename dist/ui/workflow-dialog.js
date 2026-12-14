@@ -40,7 +40,7 @@
  * arranges what that module returns.
  */
 import { matchesKey, stripTerminalSequences, truncateToWidth, visibleWidth, wrapTextWithAnsi, } from "@earendil-works/pi-tui";
-import { buildPhaseGroups, displayState, formatDuration, header, isLive, } from "../workflow/progress.js";
+import { buildPhaseGroups, displayState, formatElapsed, formatElapsedCompact, header, isLive, } from "../workflow/progress.js";
 import { SPINNER } from "./agent-widget.js";
 import { ASCII_GLYPHS, clampLine, formatCompactTokens, formatModel, formatThinking, REPLAYED_ANNOTATION, styleWorkflowCardLines, UNICODE_GLYPHS, } from "./workflow-card.js";
 /** Fallback width when the caller does not know the terminal's. */
@@ -225,7 +225,7 @@ export function subStatusAnnotations(entry, state, now) {
     if (entry.attempt != null && entry.attempt > 1)
         parts.push(`attempt ${entry.attempt}`);
     if (state === "queued" && entry.queuedAt != null) {
-        parts.push(`waiting ${formatDuration(Math.max(0, now - entry.queuedAt))}`);
+        parts.push(`waiting ${formatElapsed(Math.max(0, now - entry.queuedAt))}`);
     }
     return parts;
 }
@@ -426,7 +426,7 @@ function agentRow(options) {
     }
     // The duration sits flush right, so a column of rows reads as a column of
     // durations rather than as ragged text.
-    const duration = entry.durationMs ? [{ text: `${formatDuration(entry.durationMs)} `, color: "dim" }] : [];
+    const duration = entry.durationMs ? [{ text: `${formatElapsedCompact(entry.durationMs)} `, color: "dim" }] : [];
     return duration.length > 0 ? rightAlign(head, duration, width) : clampLine(head, width);
 }
 /** The agent row's dot-separated tail. The model is not in it — it leads. */
@@ -538,7 +538,7 @@ export function layoutWorkflowDialog(input) {
         if (entry.toolCalls)
             stats.push(`${entry.toolCalls} tool call${entry.toolCalls === 1 ? "" : "s"}`);
         if (entry.durationMs)
-            stats.push(formatDuration(entry.durationMs));
+            stats.push(formatElapsed(entry.durationMs));
         if (stats.length > 0) {
             detailRows.push(clampLine([{ text: ` ${stats.join(" · ")}`, color: "dim" }], rightWidth));
         }

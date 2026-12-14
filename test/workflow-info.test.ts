@@ -8,7 +8,7 @@
 import { describe, expect, it } from "vitest";
 import type { WorkflowEntry } from "../src/workflow/progress.js";
 import { createWorkflowTask, type WorkflowTask } from "../src/workflow/task.js";
-import { toWorkflowDetail, toWorkflowInfo } from "../src/workflow-info.js";
+import { savedWorkflowDetail, toWorkflowDetail, toWorkflowInfo } from "../src/workflow-info.js";
 
 function task(over: Partial<WorkflowTask> = {}): WorkflowTask {
   return Object.assign(
@@ -43,19 +43,23 @@ describe("toWorkflowInfo", () => {
       doneCount: 1,
       totalTokens: 10,
       totalToolCalls: 3,
+      phaseLabel: "Scan (1/2)",
       error: "boom",
+      failures: ["a1 failed"],
+      stopReason: "session_end",
       workflowProgress: progress,
     }), 9999);
 
     expect(Object.keys(info).sort()).toEqual([
       "agentCount", "completedAt", "description", "doneCount", "durationMs", "error", "failedCount",
-      "id", "name", "startedAt", "status", "toolCallId", "totalTokens", "totalToolCalls",
+      "failures", "id", "name", "phaseLabel", "startedAt", "status", "stopReason", "toolCallId", "totalTokens",
+      "totalToolCalls",
     ]);
     expect(info).toMatchObject({
       id: "wf_1", name: "demo", status: "completed", startedAt: 1000,
       completedAt: 4000, durationMs: 3000, agentCount: 2, doneCount: 1,
-      failedCount: 1, description: "d", toolCallId: "tc-1",
-      error: "boom",
+      failedCount: 1, phaseLabel: "Scan (1/2)", description: "d", toolCallId: "tc-1",
+      error: "boom", failures: ["a1 failed"],
     });
   });
 
@@ -65,11 +69,12 @@ describe("toWorkflowInfo", () => {
 
     expect(Object.keys(info).sort()).toEqual([
       "agentCount", "doneCount", "durationMs", "failedCount", "id", "name",
-      "startedAt", "status", "totalTokens", "totalToolCalls",
+      "phaseLabel", "startedAt", "status", "totalTokens", "totalToolCalls",
     ]);
     expect(info.name).toBe("wf_1");
     expect(info.status).toBe("running");
     expect(info.durationMs).toBe(500);
+    expect(info.phaseLabel).toBe("");
   });
 });
 
@@ -143,5 +148,24 @@ describe("toWorkflowDetail", () => {
     expect(info).not.toHaveProperty("result");
     expect(info).not.toHaveProperty("args");
     expect(info).not.toHaveProperty("logs");
+  });
+});
+
+describe("savedWorkflowDetail", () => {
+  it("reads a lost running record as killed by the session ending, with no counts", () => {
+    const detail = savedWorkflowDetail({ runId: "wf_1", name: "audit", status: "running", startTime: 1000, journalPath: "/j" });
+
+    expect(detail).toEqual({
+      id: "wf_1", name: "audit", status: "killed", startedAt: 1000, durationMs: 0,
+      agentCount: 0, doneCount: 0, failedCount: 0, totalTokens: 0, totalToolCalls: 0, phaseLabel: "",
+      stopReason: "session_end", saved: true, version: 0, agents: [], logs: [],
+    });
+  });
+
+  it("keeps a settled record's status and times", () => {
+    const detail = savedWorkflowDetail({ runId: "wf_1", name: "audit", status: "completed", startTime: 1000, endTime: 4000 });
+
+    expect(detail).toMatchObject({ status: "completed", completedAt: 4000, durationMs: 3000, saved: true });
+    expect("stopReason" in detail).toBe(false);
   });
 });

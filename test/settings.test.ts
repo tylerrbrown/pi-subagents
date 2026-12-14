@@ -144,6 +144,16 @@ describe("settings persistence", () => {
     expect(loadSettings(projectDir)).toEqual({}); // non-boolean dropped
   });
 
+  it("round-trips sessionLayout; keeps the two values, drops others", () => {
+    for (const v of ["per-parent", "flat"] as const) {
+      saveSettings({ sessionLayout: v }, projectDir);
+      expect(loadSettings(projectDir)).toEqual({ sessionLayout: v });
+    }
+    saveSettings({}, projectDir);
+    writeGlobal({ sessionLayout: "nested" } as any);
+    expect(loadSettings(projectDir)).toEqual({});
+  });
+
   it("round-trips cacheRetention; keeps the four values, drops others", () => {
     for (const v of ["inherit", "none", "short", "long"] as const) {
       saveSettings({ cacheRetention: v }, projectDir);
@@ -361,6 +371,20 @@ describe("settings persistence", () => {
       for (const bad of [-1, 1025, 1.5, "four", null]) {
         writeProject({ maxConcurrentForeground: bad });
         expect(loadSettings(projectDir).maxConcurrentForeground).toBeUndefined();
+      }
+    });
+
+    it("keeps headlessWaitMinutes, including 0 (explicit no limit) and the 24 h ceiling", () => {
+      for (const ok of [0, 10, 1440]) {
+        writeProject({ headlessWaitMinutes: ok });
+        expect(loadSettings(projectDir)).toEqual({ headlessWaitMinutes: ok });
+      }
+    });
+
+    it("drops out-of-range or non-integer headlessWaitMinutes", () => {
+      for (const bad of [-1, 1441, 1.5, "ten", null]) {
+        writeProject({ headlessWaitMinutes: bad });
+        expect(loadSettings(projectDir).headlessWaitMinutes).toBeUndefined();
       }
     });
 
@@ -617,6 +641,7 @@ describe("settings persistence", () => {
         setFleetView: vi.fn(),
         setAgentMentions: vi.fn(),
       setRememberAgents: vi.fn(),
+      setSessionLayout: vi.fn(),
       setCacheRetention: vi.fn(),
         setWidgetMode: vi.fn(),
         setViewerMarkdown: vi.fn(),
@@ -782,6 +807,13 @@ describe("settings persistence", () => {
       expect(appliers.setRememberAgents).toHaveBeenCalledTimes(1); // absence is "use default"
     });
 
+    it("applies sessionLayout; skips it when absent", () => {
+      applySettings({ sessionLayout: "flat" }, appliers);
+      expect(appliers.setSessionLayout).toHaveBeenCalledWith("flat");
+      applySettings({}, appliers);
+      expect(appliers.setSessionLayout).toHaveBeenCalledTimes(1); // absence is "use default"
+    });
+
     it("applies cacheRetention; skips it when absent", () => {
       applySettings({ cacheRetention: "short" }, appliers);
       expect(appliers.setCacheRetention).toHaveBeenCalledWith("short");
@@ -894,6 +926,7 @@ describe("settings persistence", () => {
         setFleetView: vi.fn(),
         setAgentMentions: vi.fn(),
       setRememberAgents: vi.fn(),
+      setSessionLayout: vi.fn(),
       setCacheRetention: vi.fn(),
         setWidgetMode: vi.fn(),
         setViewerMarkdown: vi.fn(),

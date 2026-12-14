@@ -9,19 +9,24 @@ import { MAX_PACKAGE_RESOURCE_BYTES } from "../src/package-resources.js";
 describe("loadCustomAgents", () => {
   let tmpDir: string;
   let originalHome: string | undefined;
+  let originalUserProfile: string | undefined;
   let originalAgentDir: string | undefined;
 
   beforeEach(() => {
     tmpDir = mkdtempSync(join(tmpdir(), "pi-test-"));
     originalHome = process.env.HOME;
+    originalUserProfile = process.env.USERPROFILE;
     originalAgentDir = process.env.PI_CODING_AGENT_DIR;
     process.env.HOME = tmpDir;
+    process.env.USERPROFILE = tmpDir; // what os.homedir() reads on Windows
     delete process.env.PI_CODING_AGENT_DIR;
   });
 
   afterEach(() => {
     if (originalHome == null) delete process.env.HOME;
     else process.env.HOME = originalHome;
+    if (originalUserProfile == null) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = originalUserProfile;
     if (originalAgentDir == null) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
     rmSync(tmpDir, { recursive: true, force: true });
@@ -151,6 +156,22 @@ Scalar.`);
     } finally {
       warn.mockRestore();
     }
+  });
+
+  it("parses cache_retention: none, short and long; drops inherit and anything else", () => {
+    for (const v of ["none", "short", "long"]) {
+      writeAgent(`cache-${v}`, `---\ncache_retention: ${v}\n---\n\nPrompt.`);
+    }
+    writeAgent("cache-inherit", "---\ncache_retention: inherit\n---\n\nPrompt.");
+    writeAgent("cache-bogus", "---\ncache_retention: 1h\n---\n\nPrompt.");
+
+    const result = loadCustomAgents(tmpDir);
+
+    expect(result.get("cache-none")!.cacheRetention).toBe("none");
+    expect(result.get("cache-short")!.cacheRetention).toBe("short");
+    expect(result.get("cache-long")!.cacheRetention).toBe("long");
+    expect(result.get("cache-inherit")!.cacheRetention).toBeUndefined();
+    expect(result.get("cache-bogus")!.cacheRetention).toBeUndefined();
   });
 
   it("parses cache_retention: none, short and long; drops inherit and anything else", () => {
@@ -1088,12 +1109,258 @@ Good body.`);
     }
   });
 
+  it("honors PI_CODING_AGENT_DIR for global custom agent discovery", () => {
+    const altAgentDir = mkdtempSync(join(tmpdir(), "pi-alt-agent-"));
+    const originalEnv = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = altAgentDir;
+    try {
+      const globalAgentsDir = join(altAgentDir, "agents");
+      mkdirSync(globalAgentsDir, { recursive: true });
+      writeFileSync(
+        join(globalAgentsDir, "via-env.md"),
+        "---\ndescription: Discovered via env var\n---\n\nTest body.",
+      );
+
+      const result = loadCustomAgents(tmpDir);
+
+      // Agent is found at $PI_CODING_AGENT_DIR/agents, not at $HOME/.pi/agent/agents
+      expect(result.has("via-env")).toBe(true);
+      expect(result.get("via-env")!.description).toBe("Discovered via env var");
+    } finally {
+      if (originalEnv == null) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = originalEnv;
+      rmSync(altAgentDir, { recursive: true, force: true });
+    }
+  });
+
+  // Claude Code agent files name tools in PascalCase (`Read`, `Glob`), list MCP
+  // tools as bare `mcp__<server>__<tool>`, and deny with `disallowedTools`. Read
+  // literally, such a file got no built-in tools and an ignored denylist (#396).
+  describe("Claude Code tool names", () => {
+    it("maps built-in names case-insensitively and Glob/MultiEdit to their pi names", () => {
+      writeAgent("cc", `---
+tools: Read, Grep, glob, LS, Bash, Edit, MultiEdit, Write, WebFetch
+---
+Prompt.`);
+      const agent = loadCustomAgents(tmpDir).get("cc")!;
+      // WebFetch has no pi built-in: it passes through so runAgent still warns about it.
+      expect(agent.builtinToolNames).toEqual(["read", "grep", "find", "ls", "bash", "edit", "write", "WebFetch"]);
+      expect(agent.mcpToolPatterns).toBeUndefined();
+    });
+
+    it("routes bare mcp__ entries to mcpToolPatterns, not built-ins", () => {
+      writeAgent("cc", `---
+tools: Read, mcp__github__search_code, mcp__radius__*
+---
+Prompt.`);
+      const agent = loadCustomAgents(tmpDir).get("cc")!;
+      expect(agent.builtinToolNames).toEqual(["read"]);
+      expect(agent.mcpToolPatterns).toEqual(["mcp__github__search_code", "mcp__radius__*"]);
+    });
+
+    it("reads a server-level mcp__<server> entry as the whole server, as Claude Code does", () => {
+      writeAgent("cc", `---
+tools: read, mcp__radius, mcp__a__b, mcp__c__*
+---
+Prompt.`);
+      expect(loadCustomAgents(tmpDir).get("cc")!.mcpToolPatterns).toEqual(["mcp__radius__*", "mcp__a__b", "mcp__c__*"]);
+    });
+
+    it("reads Claude Code's disallowedTools key and maps its names", () => {
+      writeAgent("cc", `---
+disallowedTools: Write, Glob
+---
+Prompt.`);
+      expect(loadCustomAgents(tmpDir).get("cc")!.disallowedTools).toEqual(["Write", "write", "Glob", "find"]);
+    });
+
+    it("keeps the exact deny entry next to the built-in it maps to", () => {
+      // An extension tool named `glob` must stay denied, not turn into a deny of `find`.
+      writeAgent("cc", `---
+disallowed_tools: glob, read
+---
+Prompt.`);
+      expect(loadCustomAgents(tmpDir).get("cc")!.disallowedTools).toEqual(["glob", "find", "read"]);
+    });
+
+    it("prefers disallowed_tools when both keys are present", () => {
+      writeAgent("cc", `---
+disallowed_tools: bash
+disallowedTools: write
+---
+Prompt.`);
+      expect(loadCustomAgents(tmpDir).get("cc")!.disallowedTools).toEqual(["bash"]);
+    });
+
+    it("leaves pi-style entries unchanged", () => {
+      writeAgent("pi", `---
+tools: read, grep, ext:foo/bar
+disallowed_tools: write
+---
+Prompt.`);
+      const agent = loadCustomAgents(tmpDir).get("pi")!;
+      expect(agent.builtinToolNames).toEqual(["read", "grep"]);
+      expect(agent.extSelectors).toEqual(["ext:foo/bar"]);
+      expect(agent.mcpToolPatterns).toBeUndefined();
+      expect(agent.disallowedTools).toEqual(["write"]);
+    });
+  });
+
+  // `/agents → Eject` writes an AgentConfig back out as frontmatter. That writer
+  // and this loader are the two halves of one format, but nothing pinned them
+  // together — so a field can serialize to something the loader reads back
+  // differently, and the agent silently changes shape on eject.
+  describe("eject round-trip", () => {
+    function roundTrip(cfg: Partial<AgentConfig>) {
+      const full: AgentConfig = {
+        description: "Round trip agent",
+        systemPrompt: "Body prompt.",
+        promptMode: "append",
+        ...cfg,
+      } as AgentConfig;
+      writeAgent("rt", serializeAgentFile(full));
+      const loaded = loadCustomAgents(tmpDir).get("rt");
+      expect(loaded).toBeDefined();
+      return loaded!;
+    }
+
+    it("preserves an explicitly narrowed tool list", () => {
+      expect(roundTrip({ builtinToolNames: ["read", "grep"] }).builtinToolNames).toEqual(["read", "grep"]);
+    });
+
+    it("preserves bare mcp__ entries", () => {
+      const loaded = roundTrip({ builtinToolNames: ["read"], mcpToolPatterns: ["mcp__srv__tool", "mcp__other__*"] });
+      expect(loaded.builtinToolNames).toEqual(["read"]);
+      expect(loaded.mcpToolPatterns).toEqual(["mcp__srv__tool", "mcp__other__*"]);
+    });
+
+    it("preserves the full built-in set", () => {
+      expect(roundTrip({ builtinToolNames: [...BUILTIN_TOOL_NAMES] }).builtinToolNames)
+        .toEqual([...BUILTIN_TOOL_NAMES]);
+    });
+
+    it("preserves an empty tool list instead of widening it to every built-in", () => {
+      // `tools: none` parses to [] on load, so ejecting an agent with zero
+      // built-ins must not write `tools: all` — that hands it the whole toolbox.
+      expect(roundTrip({ builtinToolNames: [] }).builtinToolNames).toEqual([]);
+    });
+
+    it("preserves the scalar and list fields it writes", () => {
+      const loaded = roundTrip({
+        displayName: "RT",
+        model: "anthropic/claude-haiku-4-5",
+        thinking: "low",
+        maxTurns: 7,
+        allowedSubagents: ["Explore"],
+        excludeExtensions: ["ext-beta"],
+        disallowedTools: ["write"],
+        inheritContext: true,
+        runInBackground: true,
+        outputTranscript: false,
+        isolated: true,
+        memory: "project",
+        isolation: "worktree",
+      });
+      expect(loaded.displayName).toBe("RT");
+      expect(loaded.model).toBe("anthropic/claude-haiku-4-5");
+      expect(loaded.thinking).toBe("low");
+      expect(loaded.maxTurns).toBe(7);
+      expect(loaded.allowedSubagents).toEqual(["Explore"]);
+      expect(loaded.excludeExtensions).toEqual(["ext-beta"]);
+      expect(loaded.disallowedTools).toEqual(["write"]);
+      expect(loaded.inheritContext).toBe(true);
+      expect(loaded.runInBackground).toBe(true);
+      expect(loaded.outputTranscript).toBe(false);
+      expect(loaded.isolated).toBe(true);
+      expect(loaded.memory).toBe("project");
+      expect(loaded.isolation).toBe("worktree");
+    });
+
+    // The writer used to emit `run_in_background` only when truthy, so an
+    // explicit `false` was dropped. Harmless while foreground was the default
+    // and omission meant the same thing — but with `backgroundByDefault` on,
+    // dropping it flips the ejected agent to background.
+    it("preserves an explicit run_in_background: false instead of dropping it", () => {
+      expect(roundTrip({ runInBackground: false }).runInBackground).toBe(false);
+    });
+
+    it("leaves run_in_background unset when the config doesn't pin it", () => {
+      // Absent must stay absent — writing a value would freeze the agent
+      // against the setting rather than letting it follow the default.
+      expect(roundTrip({}).runInBackground).toBeUndefined();
+    });
+
+    it("preserves the extension and skill list fields", () => {
+      // These serialize as bare CSV and are re-parsed by parseExtensionsSpec /
+      // the skills field. A generate/parse mismatch here is silent: the ejected
+      // agent loads fine but with a different extension or skill scope than the
+      // one that was ejected.
+      const loaded = roundTrip({
+        extensions: ["mcp", "pi-notify"],
+        skills: ["planning", "review"],
+        disallowedTools: ["write", "edit"],
+      });
+      expect(loaded.extensions).toEqual(["mcp", "pi-notify"]);
+      expect(loaded.skills).toEqual(["planning", "review"]);
+      expect(loaded.disallowedTools).toEqual(["write", "edit"]);
+    });
+
+    it("preserves the boolean forms of extensions and skills", () => {
+      const off = roundTrip({ extensions: false, skills: false });
+      expect(off.extensions).toBe(false);
+      expect(off.skills).toBe(false);
+    });
+
+    it("preserves allowed_subagents in both its list and `all` forms", () => {
+      expect(roundTrip({ allowedSubagents: "all" }).allowedSubagents).toBe("all");
+      expect(roundTrip({ allowedSubagents: ["Explore", "Plan"] }).allowedSubagents)
+        .toEqual(["Explore", "Plan"]);
+    });
+
+    // Eject only ever ran on built-in defaults before package agents became
+    // ejectable, so these three fields had no way to reach the writer. A package
+    // agent can carry all of them, and the ejected copy SHADOWS the package
+    // file — so anything dropped here is silently lost from the running agent.
+    it("preserves ext: selectors alongside the built-in tool list", () => {
+      const loaded = roundTrip({ builtinToolNames: ["read", "grep"], extSelectors: ["ext:mcp/github"] });
+      expect(loaded.builtinToolNames).toEqual(["read", "grep"]);
+      expect(loaded.extSelectors).toEqual(["ext:mcp/github"]);
+    });
+
+    it("preserves ext: selectors when there are no built-ins", () => {
+      // Not `none`: zero built-ins with selectors present means "extension tools
+      // only", which is a wider grant than none and has to survive the trip.
+      const loaded = roundTrip({ builtinToolNames: [], extSelectors: ["ext:mcp/github"] });
+      expect(loaded.builtinToolNames).toEqual([]);
+      expect(loaded.extSelectors).toEqual(["ext:mcp/github"]);
+    });
+
+    it("preserves persist_session in both directions, and session_dir", () => {
+      expect(roundTrip({ persistSession: true, sessionDir: "/tmp/sessions" }))
+        .toMatchObject({ persistSession: true, sessionDir: "/tmp/sessions" });
+      expect(roundTrip({ persistSession: false }).persistSession).toBe(false);
+    });
+
+    it("preserves cache_retention", () => {
+      expect(roundTrip({ cacheRetention: "short" }).cacheRetention).toBe("short");
+    });
+
+    it("preserves a tool-less agent as none, not as the whole toolbox", () => {
+      expect(roundTrip({ builtinToolNames: [] }).builtinToolNames).toEqual([]);
+    });
+
+    it("preserves a description containing a colon", () => {
+      // Serialized via JSON.stringify precisely so YAML doesn't split on the colon.
+      expect(roundTrip({ description: "Scout: find things" }).description).toBe("Scout: find things");
+    });
+  });
 });
 
 describe("package-provided agents", () => {
   let tmpDir: string;
   let pkgDir: string;
   let originalHome: string | undefined;
+  let originalUserProfile: string | undefined;
   let originalAgentDir: string | undefined;
 
   beforeEach(() => {
@@ -1101,14 +1368,18 @@ describe("package-provided agents", () => {
     pkgDir = join(tmpDir, "package", "agents");
     mkdirSync(pkgDir, { recursive: true });
     originalHome = process.env.HOME;
+    originalUserProfile = process.env.USERPROFILE;
     originalAgentDir = process.env.PI_CODING_AGENT_DIR;
     process.env.HOME = tmpDir;
+    process.env.USERPROFILE = tmpDir; // what os.homedir() reads on Windows
     delete process.env.PI_CODING_AGENT_DIR;
   });
 
   afterEach(() => {
     if (originalHome == null) delete process.env.HOME;
     else process.env.HOME = originalHome;
+    if (originalUserProfile == null) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = originalUserProfile;
     if (originalAgentDir == null) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
     rmSync(tmpDir, { recursive: true, force: true });

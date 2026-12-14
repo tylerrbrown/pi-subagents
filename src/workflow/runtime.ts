@@ -322,6 +322,8 @@ export interface WorkflowRunResult {
   agentCount: number;
   /** How many of those came back from the journal instead of being spawned. */
   replayedCount: number;
+  /** Per-agent failure lines, when the run failed with any. */
+  failures?: string[];
 }
 
 /* ------------------------------------------------------------------------- *

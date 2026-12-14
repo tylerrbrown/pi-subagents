@@ -117,6 +117,17 @@ export interface WorkflowReader {
   list(): WorkflowInfo[];
 }
 
+/** Read-only snapshots of workflow runs, for `workflow_get` / `workflow_list`. */
+export interface WorkflowReader {
+  /**
+   * One run's live detail (summary + per-agent snapshot), or its saved record
+   * once the run is no longer in memory, or undefined.
+   */
+  get(id: string): WorkflowDetail | undefined;
+  /** Every current run, summary only. */
+  list(): WorkflowInfo[];
+}
+
 export interface RpcDeps {
   events: EventBus;
   pi: unknown;                    // passed through to manager.spawn
