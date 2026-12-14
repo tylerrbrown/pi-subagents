@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 The maintained fork incorporates selected changes through upstream v0.26.3 and master at 3ebbb5f. Through v0.26.1 these include nested agent descriptions, prompt inheritance, structured output guidance, scheduler failure reporting and conversation viewer controls. The fork keeps its existing resume behavior, project settings scope, agent permissions, bounded transcript rendering and workflow controls. Helper session titles use the configured role and session ID. Children retain appended parent policy. Imported session records cannot use the new upstream evicted-file resume path.
 
+### Fixed
+- **A workflow's built-in general-purpose agent no longer delegates.** The 0.27.0 merge kept the test and dropped the stop, so an untyped workflow `agent()` still received nested Agent tools. A custom agent's own `allowed_subagents` opt-in is unchanged.
+
 ## [0.27.0] - 2026-12-13
 
 > **⚠️ Note — subagent sessions leave `/resume`.** New persisted subagent sessions are saved in a folder named after the session that spawned them, so `pi --continue`, `/resume` and `pi --session <id>` show only your own conversations. Set `sessionLayout` to `flat` (`/agents → Settings → Subagent session layout`) to keep the old layout.
