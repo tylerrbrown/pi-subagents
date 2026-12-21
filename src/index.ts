@@ -12,7 +12,7 @@
 
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { type BeforeAgentStartEventResult, defineTool, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir, getSettingsListTheme } from "@earendil-works/pi-coding-agent";
 import { Container, isKeyRelease, Key, matchesKey, type ScrollViewScrollbar, type SettingItem, SettingsList, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
@@ -38,10 +38,11 @@ import { getMaxSubagentDepth, setMaxSubagentDepth } from "./nested-tools.js";
 import { foldNotificationLedger, isPersistedAgentSnapshot, MAX_CAPTURE_CHARS, type NotificationAction, type PersistedAgentRecord, type PersistedAgentSnapshot, SUBAGENT_NOTIFICATION_VERSION, SUBAGENT_RECORD_VERSION, workRecoveryDescriptor } from "./notification-ledger.js";
 import { createOutputFilePath, ensureOutputFile, getOutputTranscriptDefault, sessionTaskDir, setOutputTranscriptDefault, streamToOutputFile, writeInitialEntry } from "./output-file.js";
 import { getPackageAgentsGate, getPackageWorkflowsGate, invalidatePackageCache, packageNameForPath, seedProjectTrust, setPackageAgentsGate, setPackageWorkflowsGate, setProjectTrusted } from "./package-resources.js";
+import { samePath } from "./project-scope.js";
 import { RELATIVE_PATH_GUIDANCE } from "./prompts.js";
 import { SubagentScheduler } from "./schedule.js";
 import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
-import { applyAndEmitLoaded, loadSettings, type SubagentsSettings, saveAndEmitChanged, type ToolDescriptionMode } from "./settings.js";
+import { applyAndEmitLoaded, applySettings, loadSettings, SETTING_DEFAULTS, type SettingsAppliers, type SubagentsSettings, saveAndEmitChanged, type ToolDescriptionMode } from "./settings.js";
 import { getFailureNote, getForegroundOutcomeNote, getStatusNote, partialOutputSuffix } from "./status-note.js";
 import { toPublicAgentInfo, } from "./subagent-info.js";
 import { type AgentCapabilityAdditions, type AgentConfig, type AgentInvocation, type AgentMentionMode, type AgentRecord, type AgentTombstone, type CacheRetentionSetting, type JoinMode, type NotificationDetails, type SessionLayout, type StopReason, type SubagentType, type ThinkingLevel, type ViewerMarkdownMode, type WidgetMode } from "./types.js";
@@ -476,9 +477,14 @@ export default function (pi: ExtensionAPI) {
   setPackageWorkflowsGate(startupSettings.packageWorkflows);
   seedProjectTrust(process.cwd());
 
+  let currentCtx: ExtensionContext | undefined;
+  let loadedSettingsCwd = resolve(process.cwd());
+  let settingsAppliersRef: SettingsAppliers | undefined;
+  const activeCwd = () => currentCtx?.cwd ?? process.cwd();
+
   /** Reload shared .claude/agents definitions and explicitly admitted packages. */
-  const reloadCustomAgents = (strict = false) => {
-    const userAgents = loadCustomAgents(process.cwd(), strict);
+  const reloadCustomAgents = (strict = false, cwd = activeCwd()) => {
+    const userAgents = loadCustomAgents(cwd, strict);
     registerAgents(userAgents);
   };
 
@@ -527,7 +533,6 @@ export default function (pi: ExtensionAPI) {
   // A queued result wait must observe completion before the held idle fast-path
   // can fire, so successful waits can still suppress that redundant wake.
   const QUEUE_WAIT_POLL_MS = Math.floor(NUDGE_HOLD_MS / 4);
-  let currentCtx: ExtensionContext | undefined;
   let notificationTimer: ReturnType<typeof setTimeout> | undefined;
   let notificationFlushActive = false;
   let persistedRecords = new Map<string, PersistedAgentRecord>();
@@ -1108,7 +1113,15 @@ export default function (pi: ExtensionAPI) {
     // resumed session all land here, and any of them may follow a `pi install`
     // that added a package the cached root list predates.
     invalidatePackageCache();
-    reloadCustomAgents();
+    if (settingsAppliersRef && !samePath(ctx.cwd, loadedSettingsCwd)) {
+      loadedSettingsCwd = resolve(ctx.cwd);
+      setDefaultRunDeadlineMs(undefined);
+      setWaitCeilingMs(undefined);
+      setFallbackSubagent(undefined);
+      setDefaultContextThresholds(undefined, undefined);
+      applySettings({ ...SETTING_DEFAULTS, ...loadSettings(ctx.cwd) }, settingsAppliersRef);
+    }
+    reloadCustomAgents(false, ctx.cwd);
     if (ctx.hasUI) {
       widget.setUICtx(ctx.ui);
       fleet.setUICtx(ctx.ui as any);
@@ -2031,41 +2044,43 @@ export default function (pi: ExtensionAPI) {
   // Apply persisted settings on startup and emit `subagents:settings_loaded`.
   // Global + project merged; missing → defaults; corrupt file emits a warning
   // to stderr and falls back to defaults.
+  const settingsAppliers: SettingsAppliers = {
+    setMaxConcurrent: (n) => manager.setMaxConcurrent(n),
+    setMaxConcurrentForeground: (n) => manager.setMaxConcurrentForeground(n),
+    setDefaultMaxTurns,
+    setContextThresholds: setDefaultContextThresholds,
+    setGraceTurns,
+    setRunDeadlineMs: setDefaultRunDeadlineMs,
+    setWaitCeilingMs,
+    setHeadlessWaitMinutes: (n) => { headlessWaitMinutes = Math.max(0, n); },
+    setDefaultJoinMode,
+    setBackgroundByDefault,
+    setSchedulingEnabled,
+    setScopeModels: setScopeModelsEnabled,
+    setStrictAgentFiles: (b) => { strictAgentFiles = b; },
+    setDisableDefaultAgents: setDisableDefaultAgents,
+    setToolDescriptionMode: setToolDescriptionMode,
+    setFleetView: setFleetViewEnabled,
+    setAgentMentions: setAgentMentionMode,
+    setRememberAgents,
+    setSessionLayout,
+    setCacheRetention,
+    setWidgetMode: setWidgetMode,
+    setOutputTranscript: setOutputTranscriptDefault,
+    setWorktreeIsolation: setWorktreeIsolationEnabled,
+    setWorkflowsEnabled: setWorkflowsEnabled,
+    setMaxSubagentDepth: setMaxSubagentDepth,
+    setFallbackSubagent: setFallbackSubagent,
+    setReportUsage,
+    setShowCost,
+    setShowModel,
+    setViewerMarkdown,
+    setPackageAgents: setPackageAgentsGate,
+    setPackageWorkflows: setPackageWorkflowsGate,
+  };
+  settingsAppliersRef = settingsAppliers;
   applyAndEmitLoaded(
-    {
-      setMaxConcurrent: (n) => manager.setMaxConcurrent(n),
-      setMaxConcurrentForeground: (n) => manager.setMaxConcurrentForeground(n),
-      setDefaultMaxTurns,
-      setContextThresholds: setDefaultContextThresholds,
-      setGraceTurns,
-      setRunDeadlineMs: setDefaultRunDeadlineMs,
-      setWaitCeilingMs,
-      setHeadlessWaitMinutes: (n) => { headlessWaitMinutes = Math.max(0, n); },
-      setDefaultJoinMode,
-      setBackgroundByDefault,
-      setSchedulingEnabled,
-      setScopeModels: setScopeModelsEnabled,
-      setStrictAgentFiles: (b) => { strictAgentFiles = b; },
-      setDisableDefaultAgents: setDisableDefaultAgents,
-      setToolDescriptionMode: setToolDescriptionMode,
-      setFleetView: setFleetViewEnabled,
-      setAgentMentions: setAgentMentionMode,
-      setRememberAgents,
-      setSessionLayout,
-      setCacheRetention,
-      setWidgetMode: setWidgetMode,
-      setOutputTranscript: setOutputTranscriptDefault,
-      setWorktreeIsolation: setWorktreeIsolationEnabled,
-      setWorkflowsEnabled: setWorkflowsEnabled,
-      setMaxSubagentDepth: setMaxSubagentDepth,
-      setFallbackSubagent: setFallbackSubagent,
-      setReportUsage,
-      setShowCost,
-      setShowModel,
-      setViewerMarkdown,
-      setPackageAgents: setPackageAgentsGate,
-      setPackageWorkflows: setPackageWorkflowsGate,
-    },
+    settingsAppliers,
     (event, payload) => pi.events.emit(event, payload),
   );
 
@@ -2188,7 +2203,7 @@ Terse command-style prompts produce shallow, generic work.
 
   const loadCustomToolDescription = (): string | undefined => {
     for (const path of [
-      join(process.cwd(), ".pi", "agent-tool-description.md"),
+      join(activeCwd(), ".pi", "agent-tool-description.md"),
       join(getAgentDir(), "agent-tool-description.md"),
     ]) {
       try {
@@ -2443,7 +2458,7 @@ Terse command-style prompts produce shallow, generic work.
       widget.setUICtx(ctx.ui as UICtx);
 
       // Reload custom agents so new project/global .md files are picked up without restart
-      reloadCustomAgents();
+      reloadCustomAgents(false, ctx.cwd);
 
       const rawType = params.subagent_type as SubagentType;
       // Single decision point for dispatch (#183): unknown, disabled and
@@ -4088,7 +4103,7 @@ Terse command-style prompts produce shallow, generic work.
    */
   function packageNameOf(cfg: AgentConfig | undefined): string | undefined {
     if (cfg?.source !== "package" || !cfg.sourcePath) return undefined;
-    return packageNameForPath(cfg.sourcePath, process.cwd());
+    return packageNameForPath(cfg.sourcePath, activeCwd());
   }
 
   async function showAllAgentsList(ctx: ExtensionCommandContext) {

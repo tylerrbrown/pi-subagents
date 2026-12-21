@@ -25,6 +25,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { isSymlink, isUnsafeName, safeReadFile } from "./memory.js";
+import { inheritedReadScopes } from "./project-scope.js";
 
 export interface PreloadedSkill {
   name: string;
@@ -39,10 +40,13 @@ function loadSkillContent(name: string, cwd: string): string {
   if (isUnsafeName(name)) {
     return `(Skill "${name}" skipped: name contains path traversal characters)`;
   }
+  const projectRoots = [...inheritedReadScopes(cwd)].reverse().flatMap((scope) => [
+    join(scope, ".pi", "skills"), // project — Pi standard
+    join(scope, ".claude", "skills"), // project — Claude Code
+    join(scope, ".agents", "skills"), // project — Agent Skills spec
+  ]);
   const roots = [
-    join(cwd, ".pi", "skills"), // project — Pi standard
-    join(cwd, ".claude", "skills"), // project — Claude Code
-    join(cwd, ".agents", "skills"), // project — Agent Skills spec
+    ...projectRoots,
     join(getAgentDir(), "skills"), // user — Pi standard
     join(homedir(), ".agents", "skills"), // user — Agent Skills spec
     join(homedir(), ".pi", "skills"), // legacy global, pre-Pi

@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { NO_FALLBACK } from "./agent-types.js";
-import { projectReadScopes } from "./project-scope.js";
+import { inheritedReadScopes } from "./project-scope.js";
 import type { AgentMentionMode, CacheRetentionSetting, JoinMode, SessionLayout, ViewerMarkdownMode, WidgetMode } from "./types.js";
 
 export interface SubagentsSettings {
@@ -700,10 +700,10 @@ function readSettingsFile(path: string): SubagentsSettings {
   }
 }
 
-/** Load global defaults, then bounded project scopes from root to cwd. */
+/** Load global defaults, then shared workspace and bounded project scopes from root to cwd. */
 export function loadSettings(cwd: string = process.cwd()): SubagentsSettings {
   const settings = readSettingsFile(globalPath());
-  for (const scope of projectReadScopes(cwd)) {
+  for (const scope of inheritedReadScopes(cwd)) {
     Object.assign(settings, readSettingsFile(projectPath(scope)));
   }
   // Settings scopes merge field-wise, so validate the final pair only after

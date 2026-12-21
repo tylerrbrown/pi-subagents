@@ -12,7 +12,7 @@ import {
   packageAgentDirs,
   packageAgentFiles,
 } from "./package-resources.js";
-import { projectReadScopes } from "./project-scope.js";
+import { inheritedReadScopes } from "./project-scope.js";
 import type { AgentConfig, IsolationMode, MemoryScope, ThinkingLevel } from "./types.js";
 
 /**
@@ -78,7 +78,7 @@ export function loadCustomAgents(
   const agents = new Map<string, AgentConfig>();
   for (const dir of pkgDirs) loadFromDir(dir, agents, "package", strict, excluded);
   for (const file of pkgFiles) loadOneFile(file, agents, "package", strict);
-  for (const scope of projectReadScopes(cwd)) {
+  for (const scope of inheritedReadScopes(cwd)) {
     loadFromDir(join(scope, ".claude", "agents"), agents, "project", strict);
   }
 

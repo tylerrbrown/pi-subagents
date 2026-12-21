@@ -11,7 +11,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { defineTool, getAgentDir, getSettingsListTheme } from "@earendil-works/pi-coding-agent";
 import { Container, isKeyRelease, Key, matchesKey, SettingsList, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
@@ -37,10 +37,11 @@ import { getMaxSubagentDepth, setMaxSubagentDepth } from "./nested-tools.js";
 import { foldNotificationLedger, isPersistedAgentSnapshot, MAX_CAPTURE_CHARS, SUBAGENT_NOTIFICATION_VERSION, SUBAGENT_RECORD_VERSION, workRecoveryDescriptor } from "./notification-ledger.js";
 import { createOutputFilePath, ensureOutputFile, getOutputTranscriptDefault, sessionTaskDir, setOutputTranscriptDefault, streamToOutputFile, writeInitialEntry } from "./output-file.js";
 import { getPackageAgentsGate, getPackageWorkflowsGate, invalidatePackageCache, packageNameForPath, seedProjectTrust, setPackageAgentsGate, setPackageWorkflowsGate, setProjectTrusted } from "./package-resources.js";
+import { samePath } from "./project-scope.js";
 import { RELATIVE_PATH_GUIDANCE } from "./prompts.js";
 import { SubagentScheduler } from "./schedule.js";
 import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
-import { applyAndEmitLoaded, loadSettings, saveAndEmitChanged } from "./settings.js";
+import { applyAndEmitLoaded, applySettings, loadSettings, SETTING_DEFAULTS, saveAndEmitChanged } from "./settings.js";
 import { getFailureNote, getForegroundOutcomeNote, getStatusNote, partialOutputSuffix } from "./status-note.js";
 import { toPublicAgentInfo, } from "./subagent-info.js";
 import { createMentionProvider, mentionRoster } from "./ui/agent-mention.js";
@@ -414,9 +415,13 @@ export default function (pi) {
     setPackageAgentsGate(startupSettings.packageAgents ?? false);
     setPackageWorkflowsGate(startupSettings.packageWorkflows);
     seedProjectTrust(process.cwd());
+    let currentCtx;
+    let loadedSettingsCwd = resolve(process.cwd());
+    let settingsAppliersRef;
+    const activeCwd = () => currentCtx?.cwd ?? process.cwd();
     /** Reload shared .claude/agents definitions and explicitly admitted packages. */
-    const reloadCustomAgents = (strict = false) => {
-        const userAgents = loadCustomAgents(process.cwd(), strict);
+    const reloadCustomAgents = (strict = false, cwd = activeCwd()) => {
+        const userAgents = loadCustomAgents(cwd, strict);
         registerAgents(userAgents);
     };
     // Initial load — the only strict one. A bad edit mid-session must not kill the
@@ -462,7 +467,6 @@ export default function (pi) {
     // A queued result wait must observe completion before the held idle fast-path
     // can fire, so successful waits can still suppress that redundant wake.
     const QUEUE_WAIT_POLL_MS = Math.floor(NUDGE_HOLD_MS / 4);
-    let currentCtx;
     let notificationTimer;
     let notificationFlushActive = false;
     let persistedRecords = new Map();
@@ -1034,7 +1038,15 @@ export default function (pi) {
         // resumed session all land here, and any of them may follow a `pi install`
         // that added a package the cached root list predates.
         invalidatePackageCache();
-        reloadCustomAgents();
+        if (settingsAppliersRef && !samePath(ctx.cwd, loadedSettingsCwd)) {
+            loadedSettingsCwd = resolve(ctx.cwd);
+            setDefaultRunDeadlineMs(undefined);
+            setWaitCeilingMs(undefined);
+            setFallbackSubagent(undefined);
+            setDefaultContextThresholds(undefined, undefined);
+            applySettings({ ...SETTING_DEFAULTS, ...loadSettings(ctx.cwd) }, settingsAppliersRef);
+        }
+        reloadCustomAgents(false, ctx.cwd);
         if (ctx.hasUI) {
             widget.setUICtx(ctx.ui);
             fleet.setUICtx(ctx.ui);
@@ -1915,7 +1927,7 @@ export default function (pi) {
     // Apply persisted settings on startup and emit `subagents:settings_loaded`.
     // Global + project merged; missing → defaults; corrupt file emits a warning
     // to stderr and falls back to defaults.
-    applyAndEmitLoaded({
+    const settingsAppliers = {
         setMaxConcurrent: (n) => manager.setMaxConcurrent(n),
         setMaxConcurrentForeground: (n) => manager.setMaxConcurrentForeground(n),
         setDefaultMaxTurns,
@@ -1948,7 +1960,9 @@ export default function (pi) {
         setViewerMarkdown,
         setPackageAgents: setPackageAgentsGate,
         setPackageWorkflows: setPackageWorkflowsGate,
-    }, (event, payload) => pi.events.emit(event, payload));
+    };
+    settingsAppliersRef = settingsAppliers;
+    applyAndEmitLoaded(settingsAppliers, (event, payload) => pi.events.emit(event, payload));
     // ---- Agent tool ----
     // Schedule param + its guideline are gated on `schedulingEnabled` (read once
     // at registration; flipping the setting later requires next pi session for
@@ -2057,7 +2071,7 @@ Terse command-style prompts produce shallow, generic work.
     };
     const loadCustomToolDescription = () => {
         for (const path of [
-            join(process.cwd(), ".pi", "agent-tool-description.md"),
+            join(activeCwd(), ".pi", "agent-tool-description.md"),
             join(getAgentDir(), "agent-tool-description.md"),
         ]) {
             try {
@@ -2287,7 +2301,7 @@ Terse command-style prompts produce shallow, generic work.
             // Ensure we have UI context for widget rendering
             widget.setUICtx(ctx.ui);
             // Reload custom agents so new project/global .md files are picked up without restart
-            reloadCustomAgents();
+            reloadCustomAgents(false, ctx.cwd);
             const rawType = params.subagent_type;
             // Single decision point for dispatch (#183): unknown, disabled and
             // case-ambiguous types are refused here, BEFORE anything spawns, so a
@@ -3836,7 +3850,7 @@ Terse command-style prompts produce shallow, generic work.
     function packageNameOf(cfg) {
         if (cfg?.source !== "package" || !cfg.sourcePath)
             return undefined;
-        return packageNameForPath(cfg.sourcePath, process.cwd());
+        return packageNameForPath(cfg.sourcePath, activeCwd());
     }
     async function showAllAgentsList(ctx) {
         const allNames = getAllTypes();

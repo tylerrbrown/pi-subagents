@@ -4,7 +4,7 @@
 
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve, } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, } from "node:path";
 import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
 import type { ExtensionContext, LoadExtensionsResult } from "@earendil-works/pi-coding-agent";
 import {
@@ -33,7 +33,7 @@ import { detectEnv } from "./env.js";
 import { chooseUnpinnedHelper, UNPINNED_HELPER_REFUSAL } from "./helper-model-policy.js";
 import { buildMemoryBlock, buildReadOnlyMemoryBlock } from "./memory.js";
 import { createNestedSubagentTools, formatChildCompletions, getMaxSubagentDepth, type NestedAgentManager } from "./nested-tools.js";
-import { projectReadScopes } from "./project-scope.js";
+import { projectReadScopes, samePath, sharedWorkspaceRoot } from "./project-scope.js";
 import { buildAgentPrompt, inheritableParentPrompt, type PromptExtras } from "./prompts.js";
 import { preloadSkills } from "./skill-loader.js";
 import { createStructuredCapture, createStructuredOutputTool, structuredRetryPrompt } from "./structured-output.js";
@@ -174,6 +174,49 @@ export function parseExtensionsSpec(
     names.add(extensionCanonicalName(abs));
   }
   return { names, paths, wildcard };
+}
+
+/**
+ * Resolve compiled extensions from the shared workspace root (`REPO_HOME` /
+ * `CLAUDE_HOME`) that match the child's requested `extensions:` allowlist when
+ * the child runs in an external repository, worktree, or subfolder that does
+ * not carry `<configCwd>/.pi/extensions-dist`.
+ */
+function sharedWorkspaceExtensionPaths(
+  configCwd: string,
+  keepNames: ReadonlySet<string>,
+  loadAll: boolean,
+  excludeNames: ReadonlySet<string>,
+  projectTrusted: boolean,
+): string[] {
+  if (!projectTrusted || (!loadAll && keepNames.size === 0)) return [];
+  const shared = sharedWorkspaceRoot();
+  if (!shared || samePath(resolve(configCwd), shared)) return [];
+  const sharedPiDir = resolve(shared, ".pi");
+  const settingsPath = join(sharedPiDir, "settings.json");
+  if (!existsSync(settingsPath)) return [];
+  let rawExtensions: unknown;
+  try {
+    rawExtensions = (JSON.parse(readFileSync(settingsPath, "utf8")) as { extensions?: unknown }).extensions;
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(rawExtensions)) return [];
+  const out: string[] = [];
+  for (const entry of rawExtensions) {
+    if (typeof entry !== "string") continue;
+    const trimmed = entry.trim();
+    if (!trimmed || trimmed.startsWith("!") || trimmed.startsWith("-") || trimmed.startsWith("builtin:")) continue;
+    const rel = trimmed.replace(/^\+/, "").replace(/^\.\//, "");
+    const candidate = resolve(sharedPiDir, rel);
+    const inside = relative(sharedPiDir, candidate);
+    if (!inside || inside.startsWith("..") || isAbsolute(inside) || !existsSync(candidate)) continue;
+    if (existsSync(resolve(configCwd, ".pi", rel))) continue;
+    const canons = extensionCanonicalNames(candidate);
+    if (canons.some((n) => excludeNames.has(n))) continue;
+    if (loadAll || canons.some((n) => keepNames.has(n))) out.push(candidate);
+  }
+  return out;
 }
 
 /** Fixed security floor from Git's canonical checkout, never a model-supplied path. */
@@ -1102,10 +1145,23 @@ export async function runAgent(
   // The override filters loaded extensions down to `keepNames` minus `excludeNames`.
   // It's only needed when we're neither loading everything without excludes
   // (`extensions: true` or a `"*"` wildcard) nor nothing (`noExtensions`).
+  // The child inherits the parent's project-trust decision. pi's SettingsManager
+  // defaults to trusted, so without this a subagent in a project the user declined
+  // to trust would load its `.pi` extensions and settings, and pi's built-in MCP
+  // would start the stdio servers in its `.pi/mcp.json`.
+  const projectTrusted = ctx.isProjectTrusted();
   const loadAll = extensions === true || extensionsSpec?.wildcard === true;
-  const additionalExtensionPaths = requiredWorkGuard
-    ? [...(extensionsSpec?.paths ?? []), requiredWorkGuard]
-    : extensionsSpec?.paths.length ? extensionsSpec.paths : undefined;
+  const inheritedExtPaths = noExtensions
+    ? []
+    : sharedWorkspaceExtensionPaths(configCwd, keepNames, loadAll, excludeNames, projectTrusted);
+  const mergedExtPaths = [
+    ...new Set([
+      ...(extensionsSpec?.paths ?? []),
+      ...inheritedExtPaths,
+      ...(requiredWorkGuard ? [requiredWorkGuard] : []),
+    ]),
+  ];
+  const additionalExtensionPaths = mergedExtPaths.length > 0 ? mergedExtPaths : undefined;
   // Pre-filter discovered set, captured by the override — the exclude-typo warning
   // must compare against this, not the surviving set (absence from survivors is
   // an exclude *succeeding*).
@@ -1128,11 +1184,6 @@ export async function runAgent(
           };
         };
 
-  // The child inherits the parent's project-trust decision. pi's SettingsManager
-  // defaults to trusted, so without this a subagent in a project the user declined
-  // to trust would load its `.pi` extensions and settings, and pi's built-in MCP
-  // would start the stdio servers in its `.pi/mcp.json`.
-  const projectTrusted = ctx.isProjectTrusted();
   const settingsManager = SettingsManager.create(configCwd, agentDir, { projectTrusted });
   // That trust covers the parent's project (`configCwd`), not a directory a spawn
   // was sent into. The session answers `ctx.isProjectTrusted()` for its own cwd,

@@ -6,7 +6,7 @@ import { basename, join } from "node:path";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { BUILTIN_TOOL_NAMES, buildAgentRegistry } from "./agent-types.js";
 import { isPackageResourceExcluded, MAX_PACKAGE_RESOURCE_BYTES, packageAgentDirs, packageAgentFiles, } from "./package-resources.js";
-import { projectReadScopes } from "./project-scope.js";
+import { inheritedReadScopes } from "./project-scope.js";
 /**
  * The one thing a declared `name:` may not contain, matching Claude Code
  * exactly: it reserves `:` for plugin-scoped identifiers (`my-plugin:reviewer`)
@@ -47,7 +47,7 @@ export function loadCustomAgents(cwd, strict = false, opts = {}) {
         loadFromDir(dir, agents, "package", strict, excluded);
     for (const file of pkgFiles)
         loadOneFile(file, agents, "package", strict);
-    for (const scope of projectReadScopes(cwd)) {
+    for (const scope of inheritedReadScopes(cwd)) {
         loadFromDir(join(scope, ".claude", "agents"), agents, "project", strict);
     }
     warnAliasConflicts(buildAgentRegistry(agents));
