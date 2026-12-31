@@ -31,6 +31,7 @@ import { loadCustomAgents } from "./custom-agents.js";
 import { DEFAULT_AGENTS } from "./default-agents.js";
 import { detectEnv } from "./env.js";
 import { chooseUnpinnedHelper, UNPINNED_HELPER_REFUSAL } from "./helper-model-policy.js";
+import { managedSessionName } from "./managed-session-name.js";
 import { buildMemoryBlock, buildReadOnlyMemoryBlock } from "./memory.js";
 import { createNestedSubagentTools, formatChildCompletions, getMaxSubagentDepth, type NestedAgentManager } from "./nested-tools.js";
 import { projectReadScopes, samePath, sharedWorkspaceRoot } from "./project-scope.js";
@@ -1167,7 +1168,7 @@ export async function runAgent(
   // an exclude *succeeding*).
   let discoveredNames: Set<string> | undefined;
   const extensionsOverride: ((base: LoadExtensionsResult) => LoadExtensionsResult) | undefined =
-    !requiredWorkGuard && (noExtensions || (loadAll && !hasExcludes))
+    !requiredWorkGuard && noExtensions
       ? undefined
       : (base) => {
           discoveredNames = new Set(base.extensions.flatMap((e) => extensionCanonicalNames(e.path)));
@@ -1177,6 +1178,8 @@ export async function runAgent(
               if (requiredWorkGuard && resolve(e.path) === requiredWorkGuard) return true;
               if (e.path === `<inline:${SCOPE_GATE_NAME}>`) return true; // ours, not the agent's
               const canons = extensionCanonicalNames(e.path);
+              // The root namer can guess from input or copy the parent's startup title.
+              if (canons.includes("title-session-namer")) return false;
               if (requiredWorkGuard && (noExtensions || canons.includes("work-agent-binding"))) return false;
               if (canons.some((n) => excludeNames.has(n))) return false; // exclude wins
               return loadAll || canons.some((n) => keepNames.has(n));
@@ -1447,6 +1450,17 @@ export async function runAgent(
         })
       : SessionManager.inMemory(effectiveCwd);
 
+  const savedName = sessionManager.getSessionName?.();
+  // A failed naming lookup must not block startup or expose lookup/composer details.
+  const name = savedName || await managedSessionName(
+    ctx, options.pi, options.agentId, prompt, !!options.bindBeforeExtensions, options.signal,
+  ).catch(() => undefined);
+  if (!name) {
+    const message = "Helper session name unresolved. Continuing without a title.";
+    if (ctx.hasUI) ctx.ui.notify(message, "warning");
+    else console.warn(`[pi-subagents] ${message}`);
+  }
+
   // Pi 0.80.8 replaced createAgentSession's modelRegistry option with
   // modelRuntime, but ExtensionContext still exposes only the registry facade.
   // Pass both so the full supported Pi range retains the parent's providers.
@@ -1485,9 +1499,7 @@ export async function runAgent(
   // Before bindExtensions, so session_start handlers already see the wrapper.
   installCacheRetention(session, agentConfig?.cacheRetention ?? getCacheRetention());
 
-  // Named before extensions bind so the parent auto-namer keeps this name.
-  const role = agentConfig?.name ?? type;
-  session.setSessionName(options.agentId ? `${role}#${options.agentId.slice(0, 8)}` : role);
+  if (name && !savedName) session.setSessionName(name);
 
   if (options.bindBeforeExtensions) {
     try {
