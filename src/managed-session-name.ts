@@ -66,17 +66,23 @@ export async function managedSessionName(
   try {
     const local: { job?: unknown } = JSON.parse(readFileSync(pointer, "utf8"));
     if (typeof local.job !== "string" || !/^[a-z0-9]{8}$/.test(local.job)) throw new Error("Invalid Job pointer");
-    const prime: { id?: string; tree?: string } = JSON.parse(await work(["prime", "--job", local.job]));
+    // Read-only and independent, so run together: each Work call takes about two seconds.
+    const [primeJson, jobJson, subjectJson] = await Promise.all([
+      work(["prime", "--job", local.job]),
+      work(["job", "show", local.job]),
+      work(["subject", "list"]),
+    ]);
+    const prime: { id?: string; tree?: string } = JSON.parse(primeJson);
     if (prime.id !== local.job || typeof prime.tree !== "string" ||
         pathKey(prime.tree) !== pathKey(realpathSync(root))) throw new Error("Parent tree mismatch");
     const record: { job?: { id?: string; tree?: string; state?: string }; case?: { area?: string } } =
-      JSON.parse(await work(["job", "show", local.job]));
+      JSON.parse(jobJson);
     if (record.job?.id !== local.job || record.job.state !== "doing" ||
         typeof record.job.tree !== "string" || pathKey(record.job.tree) !== pathKey(prime.tree) ||
         typeof record.case?.area !== "string" || !record.case.area) throw new Error("Job or Case mismatch");
     area = record.case.area;
     const { subjects }: { subjects: { area?: string; retired?: string | null; name?: string }[] } =
-      JSON.parse(await work(["subject", "list"]));
+      JSON.parse(subjectJson);
     const matches = subjects.filter(row => row.area === area && row.retired === null);
     const name = matches[0]?.name;
     if (matches.length !== 1 || typeof name !== "string" || !name.trim()) throw new Error("No unique active Subject");
