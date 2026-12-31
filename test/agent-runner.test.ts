@@ -11,6 +11,7 @@ const {
   defaultResourceLoaderCtor,
   loaderExtensionsRef,
   getAgentDir,
+  managedSessionName,
   sessionManagerInMemory,
   sessionManagerCreate,
   sessionManagerOpen,
@@ -28,6 +29,7 @@ const {
     },
   },
   getAgentDir: vi.fn(() => "/mock/agent-dir"),
+  managedSessionName: vi.fn(),
   sessionManagerInMemory: vi.fn(() => ({ kind: "memory-session-manager" })),
   sessionManagerCreate: vi.fn(() => ({ kind: "persistent-session-manager" })),
   // A child session this parent spawned: its header names the parent's file
@@ -125,6 +127,9 @@ vi.mock("../src/prompts.js", () => ({
   inheritableParentPrompt: (prompt: string) => prompt,
   buildAgentPrompt: vi.fn(() => "system prompt"),
 }));
+
+// Its own lookups are covered in managed-session-name.test.ts.
+vi.mock("../src/managed-session-name.js", () => ({ managedSessionName }));
 
 vi.mock("../src/memory.js", () => ({
   buildMemoryBlock: vi.fn(() => ""),
@@ -256,6 +261,8 @@ beforeEach(() => {
   createAgentSession.mockReset();
   defaultResourceLoaderCtor.mockClear();
   getAgentDir.mockClear();
+  managedSessionName.mockReset();
+  managedSessionName.mockResolvedValue(undefined);
   sessionManagerInMemory.mockClear();
   sessionManagerCreate.mockClear();
   sessionManagerOpen.mockClear();
@@ -551,42 +558,63 @@ describe("agent-runner final output capture", () => {
     expect(result.failure).toBeUndefined();
   });
 
-  it("sets the agent name as session name before binding extensions", async () => {
+  it("sets the managed Work name before binding extensions", async () => {
     const { session } = createSession("NAMED");
     createAgentSession.mockResolvedValue({ session });
+    managedSessionName.mockResolvedValue("LifeOS Sessions - Fix Helper Names#a1b2c3d4");
 
-    await runAgent(ctx, "Explore", "go", { pi });
+    await runAgent(ctx, "Explore", "go", { pi, agentId: "a1b2c3d4e5f6" });
 
-    expect(session.setSessionName).toHaveBeenCalledWith("Explore");
+    expect(managedSessionName).toHaveBeenCalledWith(ctx, pi, "a1b2c3d4e5f6", "go", false, undefined);
+    expect(session.setSessionName).toHaveBeenCalledExactlyOnceWith("LifeOS Sessions - Fix Helper Names#a1b2c3d4");
     const setOrder = session.setSessionName.mock.invocationCallOrder[0];
     const bindOrder = session.bindExtensions.mock.invocationCallOrder[0];
     expect(setOrder).toBeLessThan(bindOrder);
   });
 
-  it("suffixes the session name with a short agentId so parallel spawns are distinguishable", async () => {
+  it("keeps a reopened helper's saved title without looking one up", async () => {
     const { session } = createSession("NAMED");
     createAgentSession.mockResolvedValue({ session });
+    sessionManagerOpen.mockReturnValueOnce({
+      kind: "reopened-session-manager",
+      getHeader: () => ({ parentSession: "/sessions/parent.jsonl" }),
+      getCwd: () => "/child-cwd",
+      getSessionName: () => "LifeOS Sessions - Fix Helper Names#a1b2c3d4",
+    } as any);
 
-    await runAgent(ctx, "Explore", "go", { pi, agentId: "a1b2c3d4e5f6" });
+    await runAgent(ctx, "Explore", "carry on", {
+      pi, agentId: "61f471ad9e3c", resumeSessionFile: "/sessions/explore.jsonl",
+    });
 
-    expect(session.setSessionName).toHaveBeenCalledWith("Explore#a1b2c3d4");
+    expect(managedSessionName).not.toHaveBeenCalled();
+    expect(session.setSessionName).not.toHaveBeenCalled();
   });
 
-  it("keeps prompt-derived labels out of the child session title before binding", async () => {
+  it.each([true, false])("leaves an unresolved helper untitled with a fixed warning (hasUI=%s)", async (hasUI) => {
     const { session } = createSession("NAMED");
     createAgentSession.mockResolvedValue({ session });
+    managedSessionName.mockRejectedValue(new Error("Private task information"));
+    const notify = vi.fn();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const parentCtx = {
       ...ctx,
+      hasUI,
+      ui: { notify },
       sessionManager: { ...ctx.sessionManager, getSessionName: () => "Inbox - Quarantine Release Work" },
     };
 
     const options = { pi, agentId: "61f471ad9e3c", displayDescription: "Private task information from mention" };
-    await runAgent(parentCtx, "Explore", "Private task information should stay in this conversation", options);
+    try {
+      const result = await runAgent(parentCtx, "Explore", "Private task information should stay in this conversation", options);
 
-    expect(session.setSessionName).toHaveBeenCalledWith("Explore#61f471ad");
-    const setOrder = session.setSessionName.mock.invocationCallOrder[0];
-    const bindOrder = session.bindExtensions.mock.invocationCallOrder[0];
-    expect(setOrder).toBeLessThan(bindOrder);
+      expect(result.responseText).toBe("NAMED");
+      expect(session.setSessionName).not.toHaveBeenCalled();
+      const message = "Helper session name unresolved. Continuing without a title.";
+      expect(notify.mock.calls).toEqual(hasUI ? [[message, "warning"]] : []);
+      expect(warn.mock.calls).toEqual(hasUI ? [] : [[`[pi-subagents] ${message}`]]);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 
@@ -2640,18 +2668,25 @@ describe("agent-runner extension allowlist", () => {
     vi.mocked(getToolNamesForType).mockReturnValueOnce(BUILTINS_7);
   }
 
-  it("['*'] short-circuits — no extensionsOverride, behaves like extensions: true", async () => {
+  it("['*'] loads everything except the root session namer, like extensions: true", async () => {
     setupArrayAgent(["*"]);
-    withExtensions({ "/ext/a.ts": ["tool_a"] });
+    withExtensions({
+      "/ext/a.ts": ["tool_a"],
+      "/ext/title-session-namer.ts": ["namer_tool"],
+      "/ext/b/index.ts": ["tool_b"],
+    });
     const { session } = createSession("OK");
     createAgentSession.mockResolvedValue({ session });
 
     await runAgent(ctx, "Explore", "go", { pi });
 
     const opts = lastLoaderOpts();
-    expect(opts.extensionsOverride).toBeUndefined();
+    expect(opts.extensionsOverride).toBeDefined();
     expect(opts.additionalExtensionPaths).toBeUndefined();
+    expect(loaderExtensionsRef.current.extensions.map((e) => e.path)).toEqual(["/ext/a.ts", "/ext/b/index.ts"]);
     expect(lastToolsPassed()).toContain("tool_a");
+    expect(lastToolsPassed()).toContain("tool_b");
+    expect(lastToolsPassed()).not.toContain("namer_tool");
   });
 
   it("['mcp'] keeps only the mcp-named extension, drops others", async () => {
@@ -3123,8 +3158,8 @@ describe("agent-runner ext: tool selectors", () => {
     expect(tools).toContain("foo_tool");
     expect(tools).not.toContain("other_tool"); // loaded but muted
     expect(tools).not.toContain("read"); // tools: ext:foo → no built-ins
-    // both extensions still load — no loader override needed under extensions: true
-    expect(lastLoaderOpts().extensionsOverride).toBeUndefined();
+    // both extensions still load under extensions: true; muting is not a loader drop
+    expect(loaderExtensionsRef.current.extensions.map((e) => e.path)).toEqual(["/ext/foo.ts", "/ext/other.ts"]);
   });
 
   it("'*' alongside ext: keeps all built-ins while the flip still applies", async () => {
@@ -3200,7 +3235,7 @@ describe("agent-runner ext: tool selectors", () => {
     );
   });
 
-  it("['*'] short-circuit survives ext: narrowing", async () => {
+  it("['*'] still loads every extension under ext: narrowing", async () => {
     setupExtAgent({ extensions: ["*"], builtinToolNames: ["read"], extSelectors: ["ext:foo/bar"] });
     withExtensions({ "/ext/foo.ts": ["bar", "baz"], "/ext/other.ts": ["other_tool"] });
     const { session } = createSession("OK");
@@ -3208,7 +3243,7 @@ describe("agent-runner ext: tool selectors", () => {
 
     await runAgent(ctx, "Explore", "go", { pi });
 
-    expect(lastLoaderOpts().extensionsOverride).toBeUndefined(); // pure-["*"] short-circuit holds
+    expect(loaderExtensionsRef.current.extensions.map((e) => e.path)).toEqual(["/ext/foo.ts", "/ext/other.ts"]);
     const tools = lastToolsPassed();
     expect(tools).toContain("bar");
     expect(tools).not.toContain("baz");
